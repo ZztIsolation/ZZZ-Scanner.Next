@@ -11,6 +11,9 @@ public sealed class GameWindow : IDisposable
     private Action? _inputGuard;
     private Rectangle _clientScreenRect;
     private float _coordinateScale = 1f;
+    private Point _cursor;
+    private long _wheelEpoch;
+    private long _clickSequence;
     private bool _disposed;
 
     private GameWindow(IntPtr handle, ClientMetrics metrics)
@@ -26,6 +29,9 @@ public sealed class GameWindow : IDisposable
     public float CoordinateScale => _coordinateScale;
     public string ActiveCaptureMode => _captureSource.Name;
     public string ActiveFrameBackend => _captureSource.FrameBackendName;
+    internal long WheelEpoch => _wheelEpoch;
+    internal LeftClickRecord? LastLeftClick { get; private set; }
+    internal string LastCaptureDiagnostic => _captureSource.LastFrameDiagnostic;
 
     public static GameWindow Find(string processName)
     {
@@ -98,6 +104,7 @@ public sealed class GameWindow : IDisposable
     public void LeftClick(Point point, int durationMs = 0)
     {
         EnsureInputAllowed();
+        _cursor = point;
         NativeMethods.SetCursorPos(point.X, point.Y);
         SendLeftClick(durationMs);
     }
@@ -108,7 +115,7 @@ public sealed class GameWindow : IDisposable
         SendLeftClick(durationMs);
     }
 
-    private static void SendLeftClick(int durationMs)
+    private void SendLeftClick(int durationMs)
     {
         NativeMethods.mouse_event(NativeMethods.MouseEventLeftDown, 0, 0, 0, UIntPtr.Zero);
         if (durationMs > 0)
@@ -117,17 +124,21 @@ public sealed class GameWindow : IDisposable
         }
 
         NativeMethods.mouse_event(NativeMethods.MouseEventLeftUp, 0, 0, 0, UIntPtr.Zero);
+        LastLeftClick = new LeftClickRecord(_cursor, _wheelEpoch, ++_clickSequence, Stopwatch.GetTimestamp());
     }
 
     public void MouseWheel(int delta)
     {
         EnsureInputAllowed();
+        _wheelEpoch++;
         NativeMethods.mouse_event(NativeMethods.MouseEventWheel, 0, 0, delta, UIntPtr.Zero);
     }
 
     public void LeftDrag(Point start, Point end, int durationMs = 120)
     {
         EnsureInputAllowed();
+        _wheelEpoch++;
+        _cursor = start;
         NativeMethods.SetCursorPos(start.X, start.Y);
         NativeMethods.mouse_event(NativeMethods.MouseEventLeftDown, 0, 0, 0, UIntPtr.Zero);
         var steps = Math.Max(4, durationMs / 16);
@@ -135,6 +146,7 @@ public sealed class GameWindow : IDisposable
         {
             var x = start.X + (end.X - start.X) * i / steps;
             var y = start.Y + (end.Y - start.Y) * i / steps;
+            _cursor = new Point(x, y);
             NativeMethods.SetCursorPos(x, y);
             Thread.Sleep(Math.Max(1, durationMs / steps));
         }
@@ -144,6 +156,7 @@ public sealed class GameWindow : IDisposable
 
     public void MoveCursor(Point point)
     {
+        _cursor = point;
         NativeMethods.SetCursorPos(point.X, point.Y);
     }
 

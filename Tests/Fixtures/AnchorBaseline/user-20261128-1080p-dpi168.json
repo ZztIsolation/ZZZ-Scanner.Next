@@ -1,0 +1,1024 @@
+{
+ "source": "User report 2026-11-28, Scanner 1.0.51, scan.log (user paths removed)",
+ "environment": {
+  "client": [
+   1920,
+   1080
+  ],
+  "dpi": 168,
+  "capture": "dxgi-raw",
+  "profile": "ZZZ背包驱动盘-16比9-fast",
+  "inventory": 374,
+  "visualTransformClass": "unknown (color diagnostic failed; fast OCR assist disabled)"
+ },
+ "transactions": [
+  {
+   "fromTop": 1,
+   "lastClickBeforeBaseline": {
+    "time": "2026-11-28 16:07:46.888",
+    "visualRow": 3,
+    "column": 9,
+    "logicalRow": 3
+   },
+   "baseline": {
+    "time": "2026-11-28 16:07:47.066",
+    "verdict": "Unique",
+    "row": "3",
+    "column": "9",
+    "best": 100
+   },
+   "samples": [
+    {
+     "time": "2026-11-28 16:07:47.191",
+     "phase": "FastProbe",
+     "verdict": "Unique",
+     "row": "3",
+     "best": 94,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      56,
+      60,
+      62
+     ],
+     "movedDistance": 56,
+     "frameDistance": 105,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.217",
+     "phase": "Settle",
+     "verdict": "None",
+     "row": "unknown",
+     "best": 29,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      69,
+      67,
+      65
+     ],
+     "movedDistance": 69,
+     "frameDistance": 61,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.233",
+     "phase": "Settle",
+     "verdict": "None",
+     "row": "unknown",
+     "best": 12,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      71,
+      68,
+      65
+     ],
+     "movedDistance": 71,
+     "frameDistance": 33,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.248",
+     "phase": "Settle",
+     "verdict": "None",
+     "row": "unknown",
+     "best": 18,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      79,
+      77,
+      75
+     ],
+     "movedDistance": 79,
+     "frameDistance": 54,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.264",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 41,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      79,
+      80,
+      81
+     ],
+     "movedDistance": 79,
+     "frameDistance": 128,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.279",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 65,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      80,
+      79,
+      77
+     ],
+     "movedDistance": 80,
+     "frameDistance": 65,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.295",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 71,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      60,
+      59,
+      56
+     ],
+     "movedDistance": 60,
+     "frameDistance": 46,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.310",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 82,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      56,
+      53,
+      56
+     ],
+     "movedDistance": 56,
+     "frameDistance": 25,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.326",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 88,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      49,
+      45,
+      50
+     ],
+     "movedDistance": 49,
+     "frameDistance": 33,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.341",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 94,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      40,
+      36,
+      42
+     ],
+     "movedDistance": 40,
+     "frameDistance": 44,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.357",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 94,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      31,
+      29,
+      39
+     ],
+     "movedDistance": 31,
+     "frameDistance": 28,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.373",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 94,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      29,
+      27,
+      37
+     ],
+     "movedDistance": 29,
+     "frameDistance": 42,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.389",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      26,
+      23,
+      34
+     ],
+     "movedDistance": 26,
+     "frameDistance": 34,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.405",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      22,
+      20,
+      31
+     ],
+     "movedDistance": 22,
+     "frameDistance": 24,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.421",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      19,
+      17,
+      31
+     ],
+     "movedDistance": 19,
+     "frameDistance": 20,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.436",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      16,
+      15,
+      29
+     ],
+     "movedDistance": 16,
+     "frameDistance": 14,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:47.452",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed",
+     "scores": [
+      14,
+      12,
+      27
+     ],
+     "movedDistance": 14,
+     "frameDistance": 2,
+     "stable": true
+    }
+   ],
+   "release": [
+    {
+     "time": "2026-11-28 16:07:47.470",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed"
+    },
+    {
+     "time": "2026-11-28 16:07:47.486",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed"
+    },
+    {
+     "time": "2026-11-28 16:07:47.503",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "OneRow",
+     "reason": "anchor_1_row_confirmed"
+    }
+   ],
+   "outcome": {
+    "event": "ROW_SCROLL_DONE",
+    "decision": "OneRow",
+    "reason": "anchor_1_row_confirmed"
+   },
+   "groundTruthRowsAdvanced": 1
+  },
+  {
+   "fromTop": 2,
+   "lastClickBeforeBaseline": {
+    "time": "2026-11-28 16:07:48.896",
+    "visualRow": 3,
+    "column": 9,
+    "logicalRow": 4
+   },
+   "baseline": {
+    "time": "2026-11-28 16:07:49.071",
+    "verdict": "Unique",
+    "row": "2",
+    "column": "9",
+    "best": 100
+   },
+   "samples": [
+    {
+     "time": "2026-11-28 16:07:49.180",
+     "phase": "FastProbe",
+     "verdict": "Unique",
+     "row": "3",
+     "best": 94,
+     "decision": "Ambiguous",
+     "reason": "anchor_impossible_shift",
+     "scores": [
+      55,
+      58,
+      56
+     ],
+     "movedDistance": 55,
+     "frameDistance": 86,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.196",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 59,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      67,
+      66,
+      64
+     ],
+     "movedDistance": 67,
+     "frameDistance": 60,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.213",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 35,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      65,
+      64,
+      64
+     ],
+     "movedDistance": 65,
+     "frameDistance": 46,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.227",
+     "phase": "Settle",
+     "verdict": "None",
+     "row": "unknown",
+     "best": 18,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      70,
+      71,
+      70
+     ],
+     "movedDistance": 70,
+     "frameDistance": 40,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.243",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 47,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      69,
+      68,
+      66
+     ],
+     "movedDistance": 69,
+     "frameDistance": 56,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.259",
+     "phase": "Settle",
+     "verdict": "Weak",
+     "row": "unknown",
+     "best": 76,
+     "decision": "Ambiguous",
+     "reason": "no_structural_match_anchor_unavailable",
+     "scores": [
+      73,
+      74,
+      73
+     ],
+     "movedDistance": 73,
+     "frameDistance": 119,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.282",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 88,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      74,
+      74,
+      74
+     ],
+     "movedDistance": 74,
+     "frameDistance": 59,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.306",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      54,
+      52,
+      56
+     ],
+     "movedDistance": 54,
+     "frameDistance": 56,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.322",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      47,
+      43,
+      50
+     ],
+     "movedDistance": 47,
+     "frameDistance": 42,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.337",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      35,
+      30,
+      39
+     ],
+     "movedDistance": 35,
+     "frameDistance": 43,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.354",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      31,
+      27,
+      37
+     ],
+     "movedDistance": 31,
+     "frameDistance": 38,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.369",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      28,
+      25,
+      36
+     ],
+     "movedDistance": 28,
+     "frameDistance": 31,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.384",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      25,
+      21,
+      32
+     ],
+     "movedDistance": 25,
+     "frameDistance": 24,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.400",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      22,
+      19,
+      32
+     ],
+     "movedDistance": 22,
+     "frameDistance": 14,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.417",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      19,
+      17,
+      29
+     ],
+     "movedDistance": 19,
+     "frameDistance": 16,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.433",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      16,
+      14,
+      27
+     ],
+     "movedDistance": 16,
+     "frameDistance": 11,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.448",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 20,
+     "stable": false
+    },
+    {
+     "time": "2026-11-28 16:07:49.463",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.479",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.494",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.509",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.525",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.541",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.555",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.571",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.587",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.602",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.618",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.633",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.649",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.664",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.679",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    },
+    {
+     "time": "2026-11-28 16:07:49.695",
+     "phase": "Settle",
+     "verdict": "Unique",
+     "row": "2",
+     "best": 100,
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict",
+     "scores": [
+      12,
+      7,
+      21
+     ],
+     "movedDistance": 12,
+     "frameDistance": 0,
+     "stable": true
+    }
+   ],
+   "release": [
+    {
+     "time": "2026-11-28 16:07:49.711",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.728",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.745",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.761",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.774",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.791",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.807",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.824",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.836",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.853",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.870",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    },
+    {
+     "time": "2026-11-28 16:07:49.886",
+     "verdict": "Unique",
+     "row": "2",
+     "decision": "Ambiguous",
+     "reason": "anchor_grid_movement_conflict"
+    }
+   ],
+   "outcome": {
+    "event": "ROW_SCROLL_AMBIGUOUS_STOP",
+    "decision": "Ambiguous",
+    "reason": "anchor_grid_movement_conflict"
+   },
+   "groundTruthRowsAdvanced": 1,
+   "analysis": "Baseline frame was at row 2 col 9 (item 27, selected before the previous scroll) although the last click selected item 36 at visual row 3 col 9 at 16:07:48.896 and its panel change was confirmed before the baseline capture. After the wheel the frame is seen at row 3 (item 36, before motion) and rests at row 2 (item 36 after one row). Content scores at rest favour one row (0:12|1:7). Using the last click (row 3) as baseline yields rowsAdvanced=1."
+  }
+ ]
+}
