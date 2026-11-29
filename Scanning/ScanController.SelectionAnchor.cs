@@ -9,6 +9,134 @@ namespace ZZZScannerNext.Scanning;
 
 public sealed partial class ScanController
 {
+    private const int BaselineConfirmTimeoutMilliseconds = 800;
+
+    private sealed record AnchorBaselineResult(
+        bool Success,
+        ViewportSignatures Viewport,
+        SelectionGridCell? Expected,
+        int Attempts,
+        double WaitMilliseconds,
+        string Message);
+
+    internal static SelectionGridCell? ResolveExpectedSelection(GameWindow window, ScanProfile profile)
+    {
+        if (window.LastLeftClick is not { } click || !SelectionClickMapper.IsEpochCurrent(click, window.WheelEpoch))
+        {
+            return null;
+        }
+
+        var cell = SelectionClickMapper.Map(
+            window.ClientScreenRect,
+            profile.Point("driveDiscOffset"),
+            profile.Point("driveDiscStep"),
+            profile.VisibleRows,
+            profile.VisibleColumns,
+            click.Screen);
+        return cell is { Row: >= 2 and <= 3 } ? cell : null;
+    }
+
+    private static async Task<AnchorBaselineResult> ConfirmAnchorBaselineAsync(
+        GameWindow window,
+        ScanProfile profile,
+        Rectangle listGridRect,
+        IReadOnlyList<Rectangle> rowSignatureRects,
+        Point neutralPoint,
+        int pollMilliseconds,
+        int visibleTopLogicalRow,
+        bool forceActive,
+        ScanLog scanLog,
+        CancellationToken token)
+    {
+        var expected = forceActive ? null : ResolveExpectedSelection(window, profile);
+        var stopwatch = Stopwatch.StartNew();
+        var lastViewport = default(ViewportSignatures);
+        var attempts = 0;
+
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            attempts = attempt;
+            if (expected is null || attempt == 2)
+            {
+                var armReason = forceActive
+                    ? "force_active"
+                    : expected is null ? "no_expected_selection" : "baseline_unconfirmed";
+                var target = expected ?? new SelectionGridCell(3, profile.VisibleColumns);
+                var offset = profile.Point("driveDiscOffset");
+                var step = profile.Point("driveDiscStep");
+                window.LeftClick(window.ToScreenPoint(new PointF(
+                    offset.X + step.X * target.Column,
+                    offset.Y + step.Y * target.Row)));
+                expected = target;
+                scanLog.WriteEvent(
+                    "WHEEL_ANCHOR_ARM",
+                    $"fromTop={visibleTopLogicalRow}, attempt={attempt}, cell={target}, reason={armReason}");
+                await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
+                window.MoveCursor(neutralPoint);
+            }
+
+            if (expected is not { } expectedCell)
+            {
+                continue;
+            }
+
+            var gate = new SelectionAnchorBaselineGate(expectedCell);
+            ViewportSignatures? previous = null;
+            var attemptWatch = Stopwatch.StartNew();
+            var sample = 0;
+            while (attemptWatch.ElapsedMilliseconds < BaselineConfirmTimeoutMilliseconds)
+            {
+                token.ThrowIfCancellationRequested();
+                if (sample > 0)
+                {
+                    await Task.Delay(Math.Max(1, pollMilliseconds), token);
+                }
+
+                sample++;
+                var viewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, profile);
+                lastViewport = viewport;
+                var stable = previous is { } previousViewport
+                    && SignatureDistance(previousViewport.Grid, viewport.Grid)
+                        <= RowScrollCoordinator.StableFrameTolerance;
+                var confirmed = gate.Observe(viewport.Anchor, stable);
+                scanLog.WriteEvent(
+                    "WHEEL_ANCHOR_BASELINE_SAMPLE",
+                    $"fromTop={visibleTopLogicalRow}, attempt={attempt}, sample={sample}, elapsedMs={attemptWatch.Elapsed.TotalMilliseconds:F1}, expected={expectedCell}, {viewport.Anchor?.Describe()}, stableWithPrevious={stable}, matchingFrames={gate.MatchingFrames}, frame={window.LastCaptureDiagnostic}");
+                previous = viewport;
+
+                if (confirmed)
+                {
+                    scanLog.WriteEvent(
+                        "WHEEL_ANCHOR_BASELINE",
+                        $"fromTop={visibleTopLogicalRow}, usable=True, expected={expectedCell}, attempt={attempt}, waitMs={stopwatch.Elapsed.TotalMilliseconds:F1}, {viewport.Anchor?.Describe()}");
+                    return new AnchorBaselineResult(
+                        true,
+                        viewport,
+                        expectedCell,
+                        attempt,
+                        stopwatch.Elapsed.TotalMilliseconds,
+                        "baseline confirmed");
+                }
+            }
+
+            scanLog.WriteEvent(
+                "WHEEL_ANCHOR_BASELINE_MISMATCH",
+                $"fromTop={visibleTopLogicalRow}, attempt={attempt}, expected={expectedCell}, lastObserved={gate.LastObserved?.ToString() ?? "none"}, matchingFrames={gate.MatchingFrames}, observations={gate.Observations}, elapsedMs={attemptWatch.Elapsed.TotalMilliseconds:F1}");
+            if (attempt == 1)
+            {
+                scanLog.SaveListSnapshot(window, listGridRect, $"anchor-baseline-mismatch-top-{visibleTopLogicalRow}.png");
+            }
+        }
+
+        return new AnchorBaselineResult(
+            false,
+            lastViewport,
+            expected,
+            attempts,
+            stopwatch.Elapsed.TotalMilliseconds,
+            "selection anchor did not match the last clicked cell within the baseline confirmation timeout");
+    }
+
     internal static RowVisualSignature[] CaptureAnchorRowSignatures(CapturedFrame frame, SelectionAnchorGeometry geometry, int gridLeft, int gridWidth)
     {
         // Compare the same interior region at the actual row pitch. The legacy equal-height

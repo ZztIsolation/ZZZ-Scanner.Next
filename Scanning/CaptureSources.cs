@@ -14,6 +14,7 @@ internal interface IWindowCaptureSource : IDisposable
 {
     string Name { get; }
     string FrameBackendName { get; }
+    string LastFrameDiagnostic => "na";
     CapturedFrame CaptureFrame(Rectangle screenRect);
     Bitmap Capture(Rectangle screenRect);
     Color GetPixel(Point point);
@@ -75,6 +76,17 @@ internal sealed class CaptureSourceCoordinator : IDisposable
             lock (_sync)
             {
                 return _source.FrameBackendName;
+            }
+        }
+    }
+
+    public string LastFrameDiagnostic
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _source.LastFrameDiagnostic;
             }
         }
     }
@@ -252,6 +264,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
     private Size _stagingSize;
     private bool _needsDuplicationReset;
     private bool _disposed;
+    private string _lastFrameDiagnostic = "na";
 
     private DxgiDesktopCaptureSource(
         IDXGIFactory1 factory,
@@ -275,6 +288,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
 
     public string Name => "dxgi";
     public string FrameBackendName => FramePolicy.UseRawFrames ? "dxgi-raw" : "bitmap-fallback";
+    public string LastFrameDiagnostic => _lastFrameDiagnostic;
 
     private static DxgiFrameBackendPolicy FramePolicy => DxgiFrameBackendPolicy.Current;
 
@@ -414,11 +428,11 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
                 ResetDuplication();
             }
 
-            var result = _duplication.AcquireNextFrame(80, out _, out resource);
+            var result = _duplication.AcquireNextFrame(80, out var frameInfo, out resource);
             if (result == Vortice.DXGI.ResultCode.InvalidCall)
             {
                 ResetDuplication();
-                result = _duplication.AcquireNextFrame(80, out _, out resource);
+                result = _duplication.AcquireNextFrame(80, out frameInfo, out resource);
             }
 
             if (result == Vortice.DXGI.ResultCode.WaitTimeout)
@@ -433,6 +447,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             }
 
             frameAcquired = true;
+            _lastFrameDiagnostic = $"dxgiPresent={frameInfo.LastPresentTime};dxgiAccumulated={frameInfo.AccumulatedFrames}";
             using var texture = resource.QueryInterface<ID3D11Texture2D>();
             var staging = EnsureStagingTexture(screenRect.Size);
             var sourceBox = new Vortice.Mathematics.Box(localRect.Left, localRect.Top, 0, localRect.Right, localRect.Bottom, 1);

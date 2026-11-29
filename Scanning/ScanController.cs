@@ -2683,32 +2683,51 @@ public sealed partial class ScanController
         window.MoveCursor(neutralPoint);
         anchor ??= ResolveSelectionAnchor(new ScanOptions(), profile, scanLog);
         var anchorTracking = !upward && anchor.Enabled;
-        var beforeViewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, anchorTracking ? profile : null);
-        if (anchorTracking && (anchor.ForceActive || beforeViewport.Anchor is not { Unique: true, Row: >= 2 and <= 3 }))
+        ViewportSignatures beforeViewport;
+        SelectionGridCell? confirmedBaselineExpected = null;
+        if (anchorTracking)
         {
-            var originalGrid = beforeViewport.Grid;
-            var offset = profile.Point("driveDiscOffset");
-            var step = profile.Point("driveDiscStep");
-            window.LeftClick(window.ToScreenPoint(new PointF(offset.X + step.X * profile.VisibleColumns, offset.Y + step.Y * 3)));
-            await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
-            window.MoveCursor(neutralPoint);
-            await WaitForListStableAsync(window, profile, listGridRect, scanLog, token);
-            beforeViewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, profile);
-            scanLog.WriteEvent("WHEEL_ANCHOR_ARM", $"fromTop={visibleTopLogicalRow}, cell=3:{profile.VisibleColumns}, {beforeViewport.Anchor?.Describe()}");
-            scanLog.WriteEvent("WHEEL_ANCHOR_ARM_GRID", $"distance={SignatureDistance(originalGrid, beforeViewport.Grid)}");
-            if (beforeViewport.Anchor is { Unique: true } armed
-                && (armed.Row != 3 || armed.Column != profile.VisibleColumns))
+            var baseline = await ConfirmAnchorBaselineAsync(
+                window,
+                profile,
+                listGridRect,
+                rowSignatureRects,
+                neutralPoint,
+                pollMilliseconds,
+                visibleTopLogicalRow,
+                anchor.ForceActive,
+                scanLog,
+                token);
+            if (!baseline.Success)
             {
-                scanLog.WriteEvent("WHEEL_ANCHOR_CONFLICT", $"fromTop={visibleTopLogicalRow}, reason=active_anchor_target_mismatch, {armed.Describe()}");
-                return ScrollRowsResult.Fail("active anchor click did not select the expected cell; viewport may have moved", retryable: false);
+                scanLog.WriteEvent(
+                    "WHEEL_ANCHOR_CONFLICT",
+                    $"fromTop={visibleTopLogicalRow}, reason=anchor_baseline_unconfirmed, expected={baseline.Expected?.ToString() ?? "unknown"}, message={baseline.Message}");
+                return ScrollRowsResult.Fail(
+                    $"selection anchor baseline unconfirmed: {baseline.Message}",
+                    retryable: false,
+                    diagnosticDetails: new Dictionary<string, object?>
+                    {
+                        ["reason"] = "anchor_baseline_unconfirmed",
+                        ["expected"] = baseline.Expected?.ToString(),
+                        ["attempts"] = baseline.Attempts,
+                        ["waitMilliseconds"] = baseline.WaitMilliseconds
+                    });
             }
+
+            beforeViewport = baseline.Viewport;
+            confirmedBaselineExpected = baseline.Expected;
+        }
+        else
+        {
+            beforeViewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, null);
         }
         var baselineAnchor = beforeViewport.Anchor;
         var anchorUsable = anchorTracking && baselineAnchor is { Unique: true, Row: >= 2 and <= 3 };
         var anchorActive = anchorUsable && anchor.Verify;
         if (anchorTracking)
         {
-            scanLog.WriteEvent("WHEEL_ANCHOR_BASELINE", $"fromTop={visibleTopLogicalRow}, usable={anchorUsable}, {baselineAnchor?.Describe()}");
+            scanLog.WriteEvent("WHEEL_ANCHOR_BASELINE_STATE", $"fromTop={visibleTopLogicalRow}, usable={anchorUsable}, expected={confirmedBaselineExpected?.ToString() ?? "unknown"}, {baselineAnchor?.Describe()}");
             if (!anchorUsable)
             {
                 scanLog.WriteEvent("WHEEL_ANCHOR_FALLBACK", $"fromTop={visibleTopLogicalRow}, reason=baseline_unavailable, mode={anchor.Mode}");
@@ -6239,11 +6258,31 @@ public sealed partial class ScanController
             try
             {
                 var name = $"navigation-failure-top-{top}.png";
-                using var image = window.Capture(grid);
-                image.Save(Path.Combine(_directory, name), System.Drawing.Imaging.ImageFormat.Png);
-                WriteEvent("NAVIGATION_FAILURE_FRAME", $"file={name}, visibleTopLogicalRow={top}");
+                if (SaveListSnapshot(window, grid, name, logAnchorEvent: false))
+                {
+                    WriteEvent("NAVIGATION_FAILURE_FRAME", $"file={name}, visibleTopLogicalRow={top}");
+                }
             }
             catch (Exception ex) { WriteEvent("NAVIGATION_FAILURE_FRAME_UNAVAILABLE", $"reason={ex.GetType().Name}"); }
+        }
+
+        public bool SaveListSnapshot(GameWindow window, Rectangle grid, string name, bool logAnchorEvent = true)
+        {
+            try
+            {
+                using var image = window.Capture(grid);
+                image.Save(Path.Combine(_directory, name), System.Drawing.Imaging.ImageFormat.Png);
+                if (logAnchorEvent)
+                {
+                    WriteEvent("ANCHOR_BASELINE_SNAPSHOT", $"file={name}");
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                WriteEvent("ANCHOR_BASELINE_SNAPSHOT_UNAVAILABLE", $"file={name}, reason={ex.GetType().Name}");
+                return false;
+            }
         }
 
         public void Write(string message)
