@@ -1,5 +1,5 @@
 {
-  "version": "2026-07-29",
+  "version": "2026-12-02",
   "source": {
     "primaryPages": [
       "https://wiki.biligame.com/zzz/%E9%A9%B1%E5%8A%A8%E7%9B%98%E5%9B%BE%E9%89%B4",
@@ -34,7 +34,9 @@
     { "name": "呼啸沙龙", "wikiListOrder": 23, "sourcePage": "https://baike.mihoyo.com/zzz/wiki/channel/map/2/46", "minRarity": "B", "maxRarity": "S" },
     { "name": "拂晓行纪", "wikiListOrder": 24, "sourcePage": "https://baike.mihoyo.com/zzz/wiki/channel/map/2/46", "minRarity": "B", "maxRarity": "S" },
     { "name": "棘刺玫瑰", "wikiListOrder": 25, "sourcePage": "https://baike.mihoyo.com/zzz/wiki/channel/map/2/46", "minRarity": "B", "maxRarity": "S" },
-    { "name": "谶羽之誓", "wikiListOrder": 26, "sourcePage": "https://baike.mihoyo.com/zzz/wiki/channel/map/2/46", "minRarity": "B", "maxRarity": "S" }
+    { "name": "谶羽之誓", "wikiListOrder": 26, "sourcePage": "https://baike.mihoyo.com/zzz/wiki/channel/map/2/46", "minRarity": "B", "maxRarity": "S" },
+    { "name": "星之碑", "wikiListOrder": 27, "sourcePage": "https://zzz.nanoka.cc/equipment/34300", "minRarity": "B", "maxRarity": "S" },
+    { "name": "赤翼夜曲", "wikiListOrder": 28, "sourcePage": "https://zzz.nanoka.cc/equipment/34400", "minRarity": "B", "maxRarity": "S" }
   ],
   "extraNameCandidates": [
     "沧浪行歌",

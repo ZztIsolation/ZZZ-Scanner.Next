@@ -793,7 +793,7 @@ internal static partial class Program
         var wikiData = WikiData.Load();
         var cleaner = new DriveDiscCleaner(wikiData);
 
-        foreach (var name in new[] { "棘刺玫瑰", "谶羽之誓" })
+        foreach (var name in new[] { "棘刺玫瑰", "谶羽之誓", "星之碑", "赤翼夜曲" })
         {
             AssertTrue(wikiData.DiscCatalog.Sets.Any(set => set.Name == name),
                 $"Expected the drive disc catalog to contain {name}.");
