@@ -311,14 +311,14 @@ internal static class HelperSecurity
         }
     }
 
-    private static bool IsSha256(string value)
+    internal static bool IsSha256(string value)
     {
         return !string.IsNullOrWhiteSpace(value)
             && value.Length == 64
             && value.All(Uri.IsHexDigit);
     }
 
-    private static bool IsSafeVersionSegment(string value)
+    internal static bool IsSafeVersionSegment(string value)
     {
         if (string.IsNullOrWhiteSpace(value)
             || value.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
@@ -334,14 +334,14 @@ internal static class HelperSecurity
             && Version.TryParse(value, out _);
     }
 
-    private static bool IsSafePackageId(string value)
+    internal static bool IsSafePackageId(string value)
     {
         return !string.IsNullOrWhiteSpace(value)
             && value.Length <= 64
             && value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_');
     }
 
-    private static bool IsSafeEntryName(string value)
+    internal static bool IsSafeEntryName(string value)
     {
         return !string.IsNullOrWhiteSpace(value)
             && !Path.IsPathRooted(value)
@@ -362,7 +362,7 @@ internal static class HelperSecurity
         return RuntimeOutputDirectories.Contains(firstSegment, StringComparer.OrdinalIgnoreCase);
     }
 
-    private static string NormalizeRelativePath(string path)
+    internal static string NormalizeRelativePath(string path)
     {
         return path.Replace('\\', '/').TrimStart('/');
     }

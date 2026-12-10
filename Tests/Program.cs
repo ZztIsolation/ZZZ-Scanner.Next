@@ -74,7 +74,13 @@ internal static partial class Program
             ("Helper scanner message limit", TestHelperScannerMessageLimitAsync),
             ("scan activity terminal gate", TestScanActivityTerminalGateAsync),
             ("canceled progress forwarding", TestCanceledProgressForwardingAsync),
-            ("Helper protocol v4 error contract", TestHelperProtocolV4Async),
+            ("Helper protocol v5 contract", TestHelperProtocolV4Async),
+            ("capture manifest validation", TestCaptureManifestValidationAsync),
+            ("capture system support and zip slip", TestCaptureSystemSupportAndZipSlipAsync),
+            ("capture ensure and manifest statuses", TestCaptureEnsureAndManifestStatusesAsync),
+            ("capture process manager once and live", TestCaptureProcessManagerOnceAndLiveAsync),
+            ("capture process manager security and failures", TestCaptureProcessManagerSecurityAndFailuresAsync),
+            ("Helper WebSocket v5 capture integration", TestHelperWebSocketV5IntegrationAsync),
             ("typed Scanner failure contract", TestScannerFailureContractAsync),
             ("WebSocket origin and token handshake", TestWebSocketHandshakeAsync),
             ("fast mode defaults", TestFastModeDefaultsAsync),
@@ -2077,8 +2083,10 @@ internal static partial class Program
 
     private static Task TestHelperProtocolV4Async()
     {
-        AssertEqual("1.3.1", ZZZScannerHelper.Program.HelperVersion);
-        AssertEqual(4, ZZZScannerHelper.Program.ProtocolVersion);
+        AssertEqual("1.4.0", ZZZScannerHelper.Program.HelperVersion);
+        AssertEqual(5, ZZZScannerHelper.Program.ProtocolVersion);
+        AssertTrue(ZZZScannerHelper.Program.DefaultCapabilities.Contains("ocr-scan"));
+        AssertTrue(ZZZScannerHelper.Program.DefaultCapabilities.Contains("packet-capture"));
         AssertTrue(ZZZScannerHelper.Program.IsAllowedOrigin("https://zzzcaculator.top"));
         AssertTrue(!ZZZScannerHelper.Program.IsAllowedOrigin("https://evil.example"));
         AssertTrue(ZZZScannerHelper.Program.IsCorsReadableOrigin("https://evil.example"));
