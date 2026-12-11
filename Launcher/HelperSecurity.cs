@@ -148,6 +148,70 @@ internal static class HelperSecurity
             $"Scanner {purpose} URL must use HTTPS; HTTP is allowed only for loopback development servers: {uri}");
     }
 
+    public static HttpClient CreateTrustedHttpClient()
+    {
+        return new HttpClient(new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+        });
+    }
+
+    public static async Task<HttpResponseMessage> SendWithTrustedRedirectsAsync(
+        HttpClient http,
+        Uri initialUri,
+        Func<Uri, HttpRequestMessage> createRequest,
+        HttpCompletionOption completionOption,
+        string purpose,
+        CancellationToken token,
+        int maxRedirects = 5)
+    {
+        var currentUri = initialUri;
+        EnsureTrustedDownloadUri(currentUri, purpose);
+
+        for (var hop = 0; hop <= maxRedirects; hop++)
+        {
+            using var request = createRequest(currentUri);
+            var response = await http.SendAsync(request, completionOption, token);
+            if (IsRedirectStatusCode(response.StatusCode) && response.Headers.Location is not null)
+            {
+                var location = response.Headers.Location;
+                var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                response.Dispose();
+                if (hop >= maxRedirects)
+                {
+                    throw new InvalidOperationException($"Scanner {purpose} exceeded maximum redirect hops ({maxRedirects}).");
+                }
+
+                EnsureTrustedDownloadUri(nextUri, $"{purpose} redirect");
+                currentUri = nextUri;
+                continue;
+            }
+
+            try
+            {
+                EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? currentUri, $"{purpose} redirect");
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+
+            return response;
+        }
+
+        throw new InvalidOperationException($"Scanner {purpose} exceeded maximum redirect hops ({maxRedirects}).");
+    }
+
+    private static bool IsRedirectStatusCode(HttpStatusCode statusCode)
+    {
+        return statusCode is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Found
+            or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
+    }
+
     public static string ResolvePathWithinRoot(string root, string relativePath)
     {
         if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))

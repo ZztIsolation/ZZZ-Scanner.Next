@@ -1568,6 +1568,260 @@ internal static partial class Program
         }
     }
 
+    private static async Task TestCaptureAuditRegressionsAsync()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "zzz-capture-audit-regressions", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            // 1. P0 OCR ClientWebSocket retry creates a fresh socket per attempt and succeeds after delayed bind.
+            var delayedPort = ReserveTcpPort();
+            using var delayedListener = new HttpListener();
+            delayedListener.Prefixes.Add($"http://127.0.0.1:{delayedPort}/");
+            using var delayedCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var serverTask = Task.Run(async () =>
+            {
+                await Task.Delay(350, delayedCts.Token);
+                delayedListener.Start();
+                var ctx = await delayedListener.GetContextAsync().WaitAsync(delayedCts.Token);
+                var wsCtx = await ctx.AcceptWebSocketAsync(null);
+                await Task.Delay(150, delayedCts.Token);
+                if (wsCtx.WebSocket.State == WebSocketState.Open)
+                {
+                    await wsCtx.WebSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "ok", delayedCts.Token);
+                }
+            });
+
+            using (var connectedWs = await ZZZScannerHelper.Program.ManagedScannerProcess.ConnectScannerSocketWithRetryAsync(
+                new Uri($"ws://127.0.0.1:{delayedPort}/ws/test-token"),
+                () => false,
+                () => 0,
+                TimeSpan.FromSeconds(5),
+                delayedCts.Token,
+                retryDelay: TimeSpan.FromMilliseconds(40)))
+            {
+                AssertEqual(WebSocketState.Open, connectedWs.State);
+            }
+
+            try { await serverTask; } catch { }
+
+            // 2. P2 HTTPS -> HTTP redirect is rejected BEFORE issuing any request to the HTTP host.
+            var evilRequested = false;
+            using (var redirectHandler = new MockCaptureHttpHandler(req =>
+            {
+                if (req.RequestUri!.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+                {
+                    evilRequested = true;
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                }
+
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("http://evil.example/capture.zip");
+                return redirect;
+            }))
+            using (var redirectHttp = new HttpClient(redirectHandler))
+            {
+                await AssertThrowsAsync<InvalidOperationException>(() =>
+                    HelperSecurity.SendWithTrustedRedirectsAsync(
+                        redirectHttp,
+                        new Uri("https://zzzcaculator.top/downloads/zzz-scanner/capture.zip"),
+                        uri => new HttpRequestMessage(HttpMethod.Get, uri),
+                        HttpCompletionOption.ResponseHeadersRead,
+                        "capture package",
+                        CancellationToken.None));
+                AssertTrue(!evilRequested);
+            }
+
+            // 3. P1 StopCaptureAsync vs RunMonitorLoopAsync completion race does not throw ObjectDisposedException,
+            //    and StopCaptureAsync waits for actual OS exit past early TerminalTcs without false lingering block.
+            var launcher = new FakeCaptureProcessLauncher();
+            var now = new DateTimeOffset(2026, 12, 11, 14, 0, 0, TimeSpan.Zero);
+            using (var fixture = await CreateReadyCaptureManagerAsync(Path.Combine(root, "race-stop"), launcher, () => now))
+            {
+                var manager = fixture.Manager;
+                var tasksRoot = Path.Combine(root, "race-stop", "capture-tasks");
+                for (var iter = 0; iter < 5; iter++)
+                {
+                    var handle = new FakeCaptureProcessHandle();
+                    launcher.OnStart = _ => handle;
+                    var started = await manager.StartCaptureAsync($"req-race-{iter}", CaptureModes.Once, CaptureRegions.Auto, () => false, CancellationToken.None);
+                    var taskDir = Path.Combine(tasksRoot, started.TaskId);
+                    var snapSha = WriteSnapshotJson(taskDir, "{\"format\":\"zzz-calculator-account-snapshot\",\"version\":1,\"driveDiscs\":[]}");
+                    WriteStatusJson(taskDir, new CaptureEngineStatus
+                    {
+                        ProtocolVersion = 1,
+                        TaskId = started.TaskId,
+                        Seq = 1,
+                        Phase = CapturePhases.Succeeded,
+                        SnapshotSeq = 1,
+                        SnapshotFile = "snapshot.json",
+                        SnapshotSha256 = snapSha,
+                    });
+                    var stopTask = manager.StopCaptureAsync($"req-stop-race-{iter}", started.TaskId, "user_requested", CancellationToken.None);
+                    await Task.Delay(15);
+                    handle.Exit(0);
+                    await stopTask;
+                    AssertTrue(!manager.IsCaptureActive);
+                }
+
+                // Early TerminalTcs (phase=failed) while process takes 120ms to actually exit (< GracefulStopTimeout 250ms).
+                var delayedExitHandle = new FakeCaptureProcessHandle();
+                launcher.OnStart = _ => delayedExitHandle;
+                var startedEarly = await manager.StartCaptureAsync("req-early-term", CaptureModes.Once, CaptureRegions.Auto, () => false, CancellationToken.None);
+                var earlyTaskDir = Path.Combine(tasksRoot, startedEarly.TaskId);
+                WriteStatusJson(earlyTaskDir, new CaptureEngineStatus
+                {
+                    ProtocolVersion = 1,
+                    TaskId = startedEarly.TaskId,
+                    Seq = 1,
+                    Phase = CapturePhases.Failed,
+                    Detail = "synthetic failure before process exits",
+                });
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(120);
+                    delayedExitHandle.Exit(1);
+                });
+                await manager.StopCaptureAsync("req-stop-early", startedEarly.TaskId, "user_requested", CancellationToken.None);
+                AssertTrue(delayedExitHandle.TryGetHasExited(out var exitedAfterStop) && exitedAfterStop);
+
+                // Next StartCaptureAsync must succeed immediately without false capture_engine_stopping!
+                var nextHandle = new FakeCaptureProcessHandle();
+                launcher.OnStart = _ => nextHandle;
+                var startedNext = await manager.StartCaptureAsync("req-after-early", CaptureModes.Once, CaptureRegions.Auto, () => false, CancellationToken.None);
+                nextHandle.Exit(0);
+                await manager.StopCaptureAsync("req-stop-next", startedNext.TaskId, "user_requested", CancellationToken.None);
+            }
+
+            // 4. P2 Cached engine with failing datamine does NOT re-download engine ZIP, deletes stale .download,
+            //    and capture_datamine_corrupt emits both repair_capture and switch_to_ocr actions.
+            var datamineRoot = Path.Combine(root, "datamine-isolation");
+            var zipBytes = CreateCaptureEngineZipBytes("zzz-capture-engine.exe", "cached-engine-v1");
+            var zipSha = Sha256Hex(zipBytes);
+            var datamineV1 = TestUtf8NoBom.GetBytes("{\"version\":\"3.4.0\"}");
+            var datamineV1Sha = Sha256Hex(datamineV1);
+            var manifestUrl = new Uri("https://zzzcaculator.top/downloads/zzz-scanner/capture-manifest.json");
+            var packageUrl = "https://zzzcaculator.top/downloads/zzz-scanner/capture/1.0.0/zzz-capture-engine.zip";
+            var datamineV1Url = "https://zzzcaculator.top/downloads/zzz-scanner/capture/datamine-3.4.0.json";
+            var datamineV2Url = "https://zzzcaculator.top/downloads/zzz-scanner/capture/datamine-3.4.1.json";
+
+            var packageDownloads = 0;
+            var currentDatamineVersion = "3.4.0";
+            var currentDatamineUrl = datamineV1Url;
+            var currentDatamineSha = datamineV1Sha;
+            var currentDatamineSize = datamineV1.Length;
+
+            using (var handler = new MockCaptureHttpHandler(req =>
+            {
+                var uri = req.RequestUri!.AbsoluteUri;
+                if (uri == manifestUrl.AbsoluteUri)
+                {
+                    var manifest = new CaptureManifest
+                    {
+                        SchemaVersion = 1,
+                        LauncherMinVersion = "1.4.0",
+                        EngineVersion = "1.0.0",
+                        SupportedGameVersion = "3.4",
+                        Status = CaptureManifestStatuses.Ready,
+                        Support = new CaptureSupport { Os = "windows", Architectures = ["x64"], MinWindowsBuild = 19041 },
+                        Package = new CapturePackage
+                        {
+                            Id = "win-x64-pktmon",
+                            PackageUrls = [packageUrl],
+                            Sha256 = zipSha,
+                            Size = zipBytes.Length,
+                            ExpandedSize = Math.Max(zipBytes.Length, 1024),
+                            Entry = "zzz-capture-engine.exe",
+                        },
+                        Datamine = new CaptureDatamine
+                        {
+                            Version = currentDatamineVersion,
+                            Urls = [currentDatamineUrl],
+                            Sha256 = currentDatamineSha,
+                            Size = currentDatamineSize,
+                        },
+                    };
+                    var json = JsonSerializer.Serialize(manifest, CaptureJsonContext.Default.CaptureManifest);
+                    return MockCaptureHttpHandler.BytesResponse(TestUtf8NoBom.GetBytes(json), "application/json");
+                }
+
+                if (uri == packageUrl)
+                {
+                    packageDownloads++;
+                    return MockCaptureHttpHandler.BytesResponse(zipBytes, "application/zip");
+                }
+
+                if (uri == datamineV1Url)
+                {
+                    return MockCaptureHttpHandler.BytesResponse(datamineV1, "application/json");
+                }
+
+                if (uri == datamineV2Url)
+                {
+                    return MockCaptureHttpHandler.BytesResponse(TestUtf8NoBom.GetBytes("{\"corrupted\":true}"), "application/json");
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }))
+            using (var http = new HttpClient(handler))
+            using (var dmManager = new CaptureProcessManager(new CaptureManagerOptions
+            {
+                CaptureRoot = datamineRoot,
+                ResolveManifestUrl = () => manifestUrl,
+                HttpClient = http,
+                SystemInfoProvider = () => new CaptureSystemInfo(true, 19045, Architecture.X64, Architecture.X64),
+                ProcessLauncher = new FakeCaptureProcessLauncher(),
+            }))
+            {
+                var ready1 = await dmManager.EnsureCaptureAsync("dm-1", false, (_, _) => Task.CompletedTask, CancellationToken.None);
+                AssertTrue(ready1.Ready);
+                AssertEqual(1, packageDownloads);
+
+                // Now manifest switches datamine to v2 with mismatched sha256; plant a stale .download file.
+                var staleTemp = Path.Combine(dmManager.DownloadsRoot, "datamine-3.4.1.json.download");
+                Directory.CreateDirectory(Path.GetDirectoryName(staleTemp)!);
+                await File.WriteAllTextAsync(staleTemp, "stale-leftover");
+
+                currentDatamineVersion = "3.4.1";
+                currentDatamineUrl = datamineV2Url;
+                currentDatamineSha = new string('f', 64);
+                currentDatamineSize = TestUtf8NoBom.GetBytes("{\"corrupted\":true}").Length;
+
+                CaptureFailureException? dmEx = null;
+                try
+                {
+                    await dmManager.EnsureCaptureAsync("dm-2", false, (_, _) => Task.CompletedTask, CancellationToken.None);
+                }
+                catch (CaptureFailureException ex)
+                {
+                    dmEx = ex;
+                }
+
+                AssertTrue(dmEx is not null);
+                AssertEqual("capture_datamine_corrupt", dmEx!.Code);
+                AssertEqual(1, packageDownloads);
+                AssertTrue(!File.Exists(staleTemp));
+
+                var errMsg = CaptureErrors.FromException(dmEx, "ensure");
+                AssertTrue(errMsg.Actions.Any(a => a.Kind == "repair_capture"));
+                AssertTrue(errMsg.Actions.Any(a => a.Kind == "switch_to_ocr"));
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(root))
+                {
+                    Directory.Delete(root, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
     private static async Task<ReadyCaptureManagerFixture> CreateReadyCaptureManagerAsync(
         string root,
         ICaptureProcessLauncher launcher,

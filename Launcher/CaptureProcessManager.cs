@@ -61,7 +61,7 @@ internal sealed class CaptureProcessManager : IDisposable
         }
         else
         {
-            _http = new HttpClient();
+            _http = HelperSecurity.CreateTrustedHttpClient();
             _ownsHttpClient = true;
         }
 
@@ -263,12 +263,47 @@ internal sealed class CaptureProcessManager : IDisposable
 
             if (!forceRepair && File.Exists(entryPath))
             {
+                var engineVerified = false;
                 try
                 {
                     await CaptureSecurity.VerifyInstalledEngineAsync(installDir, package, manifest.EngineVersion, token);
-                    var dataminePath = await EnsureDatamineAsync(manifestUrl, manifest.Datamine, requestId, forceRepair: false, report, token);
-                    var napPath = await EnsureNapAsync(manifestUrl, manifest.Nap, requestId, forceRepair: false, report, token);
-                    CommitInstalledEngine(manifest, package, entryPath, dataminePath, napPath);
+                    engineVerified = true;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    await report(new CaptureEnsureProgress
+                    {
+                        RequestId = requestId,
+                        Stage = "repair",
+                        Message = $"抓包引擎完整性校验失败，正在自动修复：{ex.Message}",
+                        EngineVersion = manifest.EngineVersion,
+                        PackageId = package.Id,
+                    }, token);
+                }
+
+                if (engineVerified)
+                {
+                    var expectedDataminePath = GetExpectedDataminePath(manifest.Datamine);
+                    var expectedNapPath = GetExpectedNapPath(manifest.Nap);
+                    var datamineReady = await IsInstalledDatamineValidAsync(manifest.Datamine, expectedDataminePath, token);
+                    var napReady = await IsInstalledNapValidAsync(manifest.Nap, expectedNapPath, token);
+                    var needsUpdate = !datamineReady
+                        || !napReady
+                        || !IsActiveEngineRecordCurrent(manifest, entryPath, expectedDataminePath, expectedNapPath);
+
+                    if (needsUpdate)
+                    {
+                        if (IsCaptureActive)
+                        {
+                            throw CreateCaptureBusyException("当前抓包任务正在运行，无法更新抓包协议数据。");
+                        }
+
+                        ThrowIfLingeringEngineActive();
+                        var dataminePath = await EnsureDatamineAsync(manifestUrl, manifest.Datamine, requestId, forceRepair: false, report, token);
+                        var napPath = await EnsureNapAsync(manifestUrl, manifest.Nap, requestId, forceRepair: false, report, token);
+                        CommitInstalledEngine(manifest, package, entryPath, dataminePath, napPath);
+                    }
+
                     await report(new CaptureEnsureProgress
                     {
                         RequestId = requestId,
@@ -281,17 +316,6 @@ internal sealed class CaptureProcessManager : IDisposable
                         Percent = 100,
                     }, token);
                     return BuildReadyResponse(requestId, ready: true);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    await report(new CaptureEnsureProgress
-                    {
-                        RequestId = requestId,
-                        Stage = "repair",
-                        Message = $"抓包引擎完整性校验失败，正在自动修复：{ex.Message}",
-                        EngineVersion = manifest.EngineVersion,
-                        PackageId = package.Id,
-                    }, token);
                 }
             }
 
@@ -351,7 +375,9 @@ internal sealed class CaptureProcessManager : IDisposable
                     "抓包引擎下载完成。",
                     requestId,
                     report,
-                    token);
+                    token,
+                    corruptionCode: "capture_package_corrupt",
+                    corruptionTitle: "抓包引擎安装包校验失败");
             }
 
             await report(new CaptureEnsureProgress
@@ -732,7 +758,12 @@ internal sealed class CaptureProcessManager : IDisposable
                 {
                     await onStarted(startedResponse, token);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (OperationCanceledException)
+                {
+                    await StopSessionInternalAsync(session, "start_cancelled", CancellationToken.None);
+                    throw;
+                }
+                catch (Exception ex)
                 {
                     HelperLog.Write($"CAPTURE_STARTED_SEND_FAILED taskId={taskId} error={ex.Message}");
                 }
@@ -848,6 +879,14 @@ internal sealed class CaptureProcessManager : IDisposable
     private async Task StopSessionInternalAsync(CaptureTaskSession session, string reason, CancellationToken token)
     {
         session.MarkStopRequested();
+        if (!session.TryClaimCleanup(CaptureTaskSession.CleanupOwnerStop))
+        {
+            // Monitor loop already claimed shutdown/disposal ownership; simply wait for it to finish.
+            try { await session.MonitorTask; } catch { }
+            try { await session.LeaseTask; } catch { }
+            return;
+        }
+
         var cancelPath = HelperSecurity.ResolvePathWithinRoot(session.TaskDir, CancelFileName);
         try
         {
@@ -861,28 +900,25 @@ internal sealed class CaptureProcessManager : IDisposable
         var processExited = false;
         try
         {
-            var processExitTask = session.ProcessHandle.WaitForExitAsync(_options.GracefulStopTimeout, token);
-            var timeoutTask = Task.Delay(_options.GracefulStopTimeout, token);
-            var winner = await Task.WhenAny(processExitTask, session.TerminalTcs.Task, timeoutTask);
-            if (winner == processExitTask)
-            {
-                processExited = await processExitTask;
-            }
-            else if (session.ProcessHandle.TryGetHasExited(out var exitedNow))
-            {
-                processExited = exitedNow;
-            }
+            // Wait for actual OS process exit for the full GracefulStopTimeout window
+            // rather than breaking early on TerminalTcs (which fires when status.json is written,
+            // milliseconds before OS teardown completes).
+            processExited = await session.ProcessHandle.WaitForExitAsync(_options.GracefulStopTimeout, token);
         }
         catch (OperationCanceledException)
         {
+            if (session.ProcessHandle.TryGetHasExited(out var exitedNow))
+            {
+                processExited = exitedNow;
+            }
         }
         catch (Exception ex)
         {
             HelperLog.Write($"CAPTURE_GRACEFUL_WAIT_FAILED taskId={session.TaskId} error={ex.Message}");
         }
 
-        session.LeaseCts.Cancel();
-        session.PollCts.Cancel();
+        session.CancelLeaseSafe();
+        session.CancelPollSafe();
 
         try { await session.LeaseTask; } catch { }
         try { await session.MonitorTask; } catch { }
@@ -929,9 +965,21 @@ internal sealed class CaptureProcessManager : IDisposable
 
     private async Task MonitorLingeringEngineExitAsync(LingeringCaptureEngine lingering)
     {
+        var maxWait = TimeSpan.FromSeconds(20);
         try
         {
-            await lingering.ProcessHandle.WaitForExitAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
+            var exitedFromWait = await lingering.ProcessHandle.WaitForExitAsync(maxWait, CancellationToken.None);
+            if (!exitedFromWait && !lingering.ProcessHandle.TryGetHasExited(out _))
+            {
+                // If WaitForExitAsync returned early (e.g. Win32Exception) and we cannot query
+                // process status, wait out the remainder of the 20s lease expiry window so
+                // _lingeringEngine is cleared consistently with PruneAndGetLingeringEngineLocked.
+                var remaining = maxWait - (_clock() - lingering.StoppedAt);
+                if (remaining > TimeSpan.Zero)
+                {
+                    await Task.Delay(remaining, CancellationToken.None);
+                }
+            }
         }
         catch
         {
@@ -943,8 +991,9 @@ internal sealed class CaptureProcessManager : IDisposable
             {
                 if (ReferenceEquals(_lingeringEngine, lingering))
                 {
-                    if ((lingering.ProcessHandle.TryGetHasExited(out var exited) && exited)
-                        || _clock() - lingering.StoppedAt >= TimeSpan.FromSeconds(20))
+                    var canQuery = lingering.ProcessHandle.TryGetHasExited(out var exited);
+                    if ((canQuery && exited)
+                        || (!canQuery && _clock() - lingering.StoppedAt >= maxWait))
                     {
                         _lingeringEngine = null;
                         shouldClear = true;
@@ -1094,11 +1143,10 @@ internal sealed class CaptureProcessManager : IDisposable
         finally
         {
             session.TerminalTcs.TrySetResult(reachedTerminal);
-            session.LeaseCts.Cancel();
+            session.CancelLeaseSafe();
 
-            if (!session.StopRequested)
+            if (session.TryClaimCleanup(CaptureTaskSession.CleanupOwnerMonitor))
             {
-                try { await session.LeaseTask; } catch { }
                 lock (_stateLock)
                 {
                     if (ReferenceEquals(_activeSession, session))
@@ -1108,6 +1156,7 @@ internal sealed class CaptureProcessManager : IDisposable
                     }
                 }
 
+                try { await session.LeaseTask; } catch { }
                 session.Dispose();
             }
         }
@@ -1546,6 +1595,7 @@ internal sealed class CaptureProcessManager : IDisposable
             DownloadsRoot,
             $"datamine-{datamine.Version}.json");
         SafeDeleteFile(downloadPath);
+        SafeDeleteFile(downloadPath + ".download");
 
         await DownloadAndVerifyArtifactAsync(
             manifestUrl,
@@ -1560,7 +1610,9 @@ internal sealed class CaptureProcessManager : IDisposable
             "抓包协议数据下载完成。",
             requestId,
             report,
-            token);
+            token,
+            corruptionCode: "capture_datamine_corrupt",
+            corruptionTitle: "抓包协议数据校验失败");
 
         try
         {
@@ -1624,6 +1676,7 @@ internal sealed class CaptureProcessManager : IDisposable
             DownloadsRoot,
             $"nap-{nap.Version}.json");
         SafeDeleteFile(downloadPath);
+        SafeDeleteFile(downloadPath + ".download");
 
         await DownloadAndVerifyArtifactAsync(
             manifestUrl,
@@ -1638,7 +1691,9 @@ internal sealed class CaptureProcessManager : IDisposable
             "抓包协议混淆表下载完成。",
             requestId,
             report,
-            token);
+            token,
+            corruptionCode: "capture_datamine_corrupt",
+            corruptionTitle: "抓包协议混淆表校验失败");
 
         try
         {
@@ -1662,10 +1717,105 @@ internal sealed class CaptureProcessManager : IDisposable
         return napPath;
     }
 
+    private string? GetExpectedDataminePath(CaptureDatamine? datamine)
+    {
+        if (datamine is null)
+        {
+            return null;
+        }
+
+        var versionDir = HelperSecurity.ResolvePathWithinRoot(DatamineRoot, datamine.Version);
+        return HelperSecurity.ResolvePathWithinRoot(versionDir, CaptureSecurity.DatamineFileName);
+    }
+
+    private string? GetExpectedNapPath(CaptureDatamine? nap)
+    {
+        if (nap is null)
+        {
+            return null;
+        }
+
+        var versionDir = HelperSecurity.ResolvePathWithinRoot(NapRoot, nap.Version);
+        return HelperSecurity.ResolvePathWithinRoot(versionDir, CaptureSecurity.NapFileName);
+    }
+
+    private static async Task<bool> IsInstalledDatamineValidAsync(
+        CaptureDatamine? datamine,
+        string? dataminePath,
+        CancellationToken token)
+    {
+        if (datamine is null)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(dataminePath) || !File.Exists(dataminePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            await CaptureSecurity.VerifyInstalledDatamineAsync(dataminePath, datamine, token);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<bool> IsInstalledNapValidAsync(
+        CaptureDatamine? nap,
+        string? napPath,
+        CancellationToken token)
+    {
+        if (nap is null)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(napPath) || !File.Exists(napPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            await CaptureSecurity.VerifyInstalledNapAsync(napPath, nap, token);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private bool IsActiveEngineRecordCurrent(
+        CaptureManifest manifest,
+        string entryPath,
+        string? dataminePath,
+        string? napPath)
+    {
+        lock (_stateLock)
+        {
+            return string.Equals(_installedVersion, manifest.EngineVersion, StringComparison.Ordinal)
+                && string.Equals(_installedSupportedGameVersion, manifest.SupportedGameVersion, StringComparison.Ordinal)
+                && string.Equals(_installedEntryPath, entryPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(_installedDataminePath, dataminePath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(_installedNapPath, napPath, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     private async Task<CaptureManifest?> DownloadManifestAsync(Uri url, CancellationToken token)
     {
-        using var response = await _http.GetAsync(url, token);
-        HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? url, "capture manifest redirect");
+        using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+            _http,
+            url,
+            hopUri => new HttpRequestMessage(HttpMethod.Get, hopUri),
+            HttpCompletionOption.ResponseContentRead,
+            "capture manifest",
+            token);
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(token);
         return await JsonSerializer.DeserializeAsync(stream, CaptureJsonContext.Default.CaptureManifest, token);
@@ -1684,7 +1834,9 @@ internal sealed class CaptureProcessManager : IDisposable
         string completedMessage,
         string requestId,
         Func<CaptureEnsureProgress, CancellationToken, Task> report,
-        CancellationToken token)
+        CancellationToken token,
+        string? corruptionCode = null,
+        string? corruptionTitle = null)
     {
         var urls = ResolveArtifactUrls(manifestUrl, rawUrls, uriPurpose).ToList();
         if (urls.Count == 0)
@@ -1693,6 +1845,8 @@ internal sealed class CaptureProcessManager : IDisposable
         }
 
         var errors = new List<string>();
+        var sawCorruption = false;
+        var sawNetworkFailure = false;
         foreach (var artifactUrl in urls)
         {
             try
@@ -1715,10 +1869,31 @@ internal sealed class CaptureProcessManager : IDisposable
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                if (ex is InvalidDataException)
+                {
+                    sawCorruption = true;
+                }
+                else
+                {
+                    sawNetworkFailure = true;
+                }
+
                 errors.Add($"{artifactUrl}: {ex.Message}");
                 SafeDeleteFile(destination);
                 SafeDeleteFile(destination + ".download");
             }
+        }
+
+        if (sawCorruption && !sawNetworkFailure && !string.IsNullOrWhiteSpace(corruptionCode))
+        {
+            throw new CaptureFailureException(
+                corruptionCode,
+                "checksum",
+                corruptionTitle ?? "文件校验失败",
+                $"所有下载地址校验失败：{string.Join(" | ", errors)}",
+                "请重新下载并修复组件；如果问题持续，请打开日志目录。",
+                retryable: true,
+                new Dictionary<string, string> { ["packageId"] = packageId });
         }
 
         throw new CaptureFailureException(
@@ -1767,14 +1942,22 @@ internal sealed class CaptureProcessManager : IDisposable
 
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                if (existingBytes > 0)
-                {
-                    request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-                }
+                using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+                    _http,
+                    url,
+                    hopUri =>
+                    {
+                        var request = new HttpRequestMessage(HttpMethod.Get, hopUri);
+                        if (existingBytes > 0)
+                        {
+                            request.Headers.Range = new RangeHeaderValue(existingBytes, null);
+                        }
 
-                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-                HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? url, $"{uriPurpose} redirect");
+                        return request;
+                    },
+                    HttpCompletionOption.ResponseHeadersRead,
+                    uriPurpose,
+                    token);
                 if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
                     && expectedSize > 0
                     && existingBytes == expectedSize)
@@ -2492,7 +2675,11 @@ internal sealed class CaptureProcessManager : IDisposable
 
     private sealed class CaptureTaskSession : IDisposable
     {
+        public const int CleanupOwnerMonitor = 1;
+        public const int CleanupOwnerStop = 2;
+
         private int _stopRequested;
+        private int _cleanupOwner;
         private int _disposed;
         private ICaptureProcessHandle? _ownedProcessHandle;
 
@@ -2527,6 +2714,43 @@ internal sealed class CaptureProcessManager : IDisposable
         public bool StopRequested => Volatile.Read(ref _stopRequested) != 0;
 
         public void MarkStopRequested() => Volatile.Write(ref _stopRequested, 1);
+
+        public bool TryClaimCleanup(int owner)
+        {
+            return Interlocked.CompareExchange(ref _cleanupOwner, owner, 0) == 0;
+        }
+
+        public void CancelLeaseSafe()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                LeaseCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void CancelPollSafe()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                PollCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
 
         public ICaptureProcessHandle? DetachProcessHandle()
         {
@@ -2576,12 +2800,12 @@ internal static class CaptureErrors
             actions.Add(new HelperErrorAction { Kind = "retry", Label = "重试" });
         }
 
-        if (code is "capture_engine_blocked_by_av" or "capture_engine_stopping" or "uac_rejected")
+        if (code is "capture_engine_blocked_by_av" or "capture_engine_stopping" or "uac_rejected" or "capture_datamine_corrupt")
         {
             actions.Add(new HelperErrorAction { Kind = "switch_to_ocr", Label = "切换到屏幕扫描（OCR）" });
         }
 
-        if (code is "capture_package_corrupt" or "capture_install_failed" or "capture_install_access_denied" or "capture_not_installed")
+        if (code is "capture_package_corrupt" or "capture_datamine_corrupt" or "capture_install_failed" or "capture_install_access_denied" or "capture_not_installed")
         {
             actions.Add(new HelperErrorAction { Kind = "repair_capture", Label = "重新下载并修复" });
         }
@@ -2667,7 +2891,13 @@ internal sealed class WindowsCaptureProcessLauncher : ICaptureProcessLauncher
 
 internal sealed class WindowsCaptureProcessHandle : ICaptureProcessHandle
 {
-    private readonly Process? _process;
+    private readonly object _gate = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private Process? _process;
+    private Task<bool>? _sharedExitWaitTask;
+    private bool _exitWaitFinished;
+    private bool _disposeCtsDisposed;
+    private bool _disposed;
 
     public WindowsCaptureProcessHandle(Process? process)
     {
@@ -2678,98 +2908,256 @@ internal sealed class WindowsCaptureProcessHandle : ICaptureProcessHandle
     {
         get
         {
-            try
+            lock (_gate)
             {
-                return _process?.Id;
-            }
-            catch
-            {
-                return null;
+                if (_disposed || _process is null)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return _process.Id;
+                }
+                catch
+                {
+                    return null;
+                }
             }
         }
     }
 
     public bool TryGetHasExited(out bool hasExited)
     {
-        if (_process is null)
+        lock (_gate)
         {
-            hasExited = false;
-            return false;
-        }
+            if (_disposed || _process is null)
+            {
+                hasExited = false;
+                return false;
+            }
 
-        try
-        {
-            hasExited = _process.HasExited;
-            return true;
-        }
-        catch
-        {
-            hasExited = false;
-            return false;
+            try
+            {
+                hasExited = _process.HasExited;
+                return true;
+            }
+            catch
+            {
+                hasExited = false;
+                return false;
+            }
         }
     }
 
     public bool TryGetExitCode(out int exitCode)
     {
-        if (_process is null)
+        lock (_gate)
         {
-            exitCode = -1;
-            return false;
-        }
+            if (_disposed || _process is null)
+            {
+                exitCode = -1;
+                return false;
+            }
 
-        try
-        {
-            exitCode = _process.HasExited ? _process.ExitCode : -1;
-            return _process.HasExited;
-        }
-        catch
-        {
-            exitCode = -1;
-            return false;
+            try
+            {
+                if (_process.HasExited)
+                {
+                    exitCode = _process.ExitCode;
+                    return true;
+                }
+
+                exitCode = -1;
+                return false;
+            }
+            catch
+            {
+                exitCode = -1;
+                return false;
+            }
         }
     }
 
     public async Task<bool> WaitForExitAsync(TimeSpan timeout, CancellationToken token)
     {
-        if (_process is null)
+        Task<bool>? exitTask;
+        lock (_gate)
         {
-            return false;
-        }
+            if (_disposed || _process is null)
+            {
+                return false;
+            }
 
-        try
-        {
-            if (_process.HasExited)
+            try
+            {
+                if (_process.HasExited)
+                {
+                    return true;
+                }
+            }
+            catch (Win32Exception)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
             {
                 return true;
             }
 
-            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            waitCts.CancelAfter(timeout);
-            await _process.WaitForExitAsync(waitCts.Token);
-            return true;
+            _sharedExitWaitTask ??= CreateSharedExitWaitTaskLocked(_process);
+            exitTask = _sharedExitWaitTask;
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+
+        if (exitTask.IsCompleted)
         {
-            return false;
+            return await exitTask;
         }
-        catch (Win32Exception)
+
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var delayTask = Task.Delay(timeout, delayCts.Token);
+        var winner = await Task.WhenAny(exitTask, delayTask);
+        if (winner == exitTask)
         {
-            return false;
+            delayCts.Cancel();
+            return await exitTask;
         }
-        catch (InvalidOperationException)
+
+        token.ThrowIfCancellationRequested();
+        return false;
+    }
+
+    private Task<bool> CreateSharedExitWaitTaskLocked(Process process)
+    {
+        var disposeToken = _disposeCts.Token;
+        return Task.Run(async () =>
         {
-            return true;
+            try
+            {
+                await process.WaitForExitAsync(disposeToken);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Win32Exception)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+            finally
+            {
+                DisposeProcessIfMarked();
+            }
+        }, CancellationToken.None);
+    }
+
+    private void DisposeProcessIfMarked()
+    {
+        Process? toDispose = null;
+        var shouldDisposeCts = false;
+        lock (_gate)
+        {
+            _exitWaitFinished = true;
+            if (_disposed)
+            {
+                if (_process is not null)
+                {
+                    toDispose = _process;
+                    _process = null;
+                }
+
+                if (!_disposeCtsDisposed)
+                {
+                    _disposeCtsDisposed = true;
+                    shouldDisposeCts = true;
+                }
+            }
+        }
+
+        if (toDispose is not null)
+        {
+            try
+            {
+                toDispose.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        if (shouldDisposeCts)
+        {
+            try
+            {
+                _disposeCts.Dispose();
+            }
+            catch
+            {
+            }
         }
     }
 
     public void Dispose()
     {
+        Process? toDisposeNow = null;
+        var canDisposeCtsNow = false;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_sharedExitWaitTask is null || _exitWaitFinished)
+            {
+                toDisposeNow = _process;
+                _process = null;
+                if (!_disposeCtsDisposed)
+                {
+                    _disposeCtsDisposed = true;
+                    canDisposeCtsNow = true;
+                }
+            }
+        }
+
         try
         {
-            _process?.Dispose();
+            _disposeCts.Cancel();
         }
         catch
         {
+        }
+
+        if (toDisposeNow is not null)
+        {
+            try
+            {
+                toDisposeNow.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        if (canDisposeCtsNow)
+        {
+            try
+            {
+                _disposeCts.Dispose();
+            }
+            catch
+            {
+            }
         }
     }
 }

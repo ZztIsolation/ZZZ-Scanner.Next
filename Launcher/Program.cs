@@ -162,7 +162,7 @@ internal static partial class Program
 
     internal sealed class HelperServer : IDisposable
     {
-        private readonly HttpClient _http = new();
+        private readonly HttpClient _http = HelperSecurity.CreateTrustedHttpClient();
         private readonly HttpListener _listener = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _tokens = new(StringComparer.Ordinal);
         private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, BrowserSession> _sessions = new();
@@ -727,8 +727,13 @@ internal static partial class Program
 
         private async Task<ScannerManifest?> DownloadManifestAsync(Uri url, CancellationToken token)
         {
-            using var response = await _http.GetAsync(url, token);
-            HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? url, "manifest redirect");
+            using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+                _http,
+                url,
+                uri => new HttpRequestMessage(HttpMethod.Get, uri),
+                HttpCompletionOption.ResponseHeadersRead,
+                "manifest",
+                token);
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(token);
             return await JsonSerializer.DeserializeAsync(stream, HelperJsonContext.Default.ScannerManifest, token);
@@ -766,14 +771,23 @@ internal static partial class Program
 
                 try
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    if (existingBytes > 0)
-                    {
-                        request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-                    }
+                    var rangeOffset = existingBytes;
+                    using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+                        _http,
+                        url,
+                        uri =>
+                        {
+                            var request = new HttpRequestMessage(HttpMethod.Get, uri);
+                            if (rangeOffset > 0)
+                            {
+                                request.Headers.Range = new RangeHeaderValue(rangeOffset, null);
+                            }
 
-                    using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-                    HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? url, "package redirect");
+                            return request;
+                        },
+                        HttpCompletionOption.ResponseHeadersRead,
+                        "package",
+                        token);
                     if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
                         && expectedSize > 0
                         && existingBytes == expectedSize)
@@ -1863,7 +1877,7 @@ internal static partial class Program
         }
     }
 
-    private sealed class ManagedScannerProcess : IAsyncDisposable
+    internal sealed class ManagedScannerProcess : IAsyncDisposable
     {
         private readonly ClientWebSocket _scannerWs;
         private readonly Process _process;
@@ -1949,52 +1963,20 @@ internal static partial class Program
                     innerException: ex);
             }
 
-            var ws = new ClientWebSocket();
+            ClientWebSocket? ws = null;
             try
             {
                 var uri = new Uri($"ws://127.0.0.1:{port}/ws/{childToken}");
-                Exception? last = null;
                 // Cold-starting the self-contained OCR scanner + ONNX runtime on a clean
                 // Windows 11 machine (especially during first-run Defender scanning) can
                 // exceed 20s; use a wall-clock 45s budget while still exiting immediately
                 // once connected or if the child exits.
-                var handshakeTimeout = TimeSpan.FromSeconds(45);
-                var handshakeWatch = Stopwatch.StartNew();
-                while (handshakeWatch.Elapsed < handshakeTimeout)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (process.HasExited)
-                    {
-                        throw ChildExited(process.ExitCode);
-                    }
-
-                    try
-                    {
-                        await ws.ConnectAsync(uri, token);
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        last = ex;
-                        var remaining = handshakeTimeout - handshakeWatch.Elapsed;
-                        if (remaining <= TimeSpan.Zero)
-                        {
-                            break;
-                        }
-                        await Task.Delay(remaining < TimeSpan.FromMilliseconds(250) ? remaining : TimeSpan.FromMilliseconds(250), token);
-                    }
-                }
-
-                if (ws.State != WebSocketState.Open)
-                {
-                    throw new HelperFailureException(
-                        "child_handshake_timeout",
-                        "launch",
-                        "扫描器启动超时",
-                        $"扫描器进程已启动，但 45 秒内没有完成本地连接：{last?.Message}",
-                        "请重试；如果问题持续，请打开日志查看启动阶段错误。",
-                        retryable: true);
-                }
+                ws = await ConnectScannerSocketWithRetryAsync(
+                    uri,
+                    () => process.HasExited,
+                    () => process.ExitCode,
+                    TimeSpan.FromSeconds(45),
+                    token);
 
                 var managed = new ManagedScannerProcess(ws, process, token);
                 managed.StartSupervisor(forward, onExited, onPumpFailed);
@@ -2002,7 +1984,7 @@ internal static partial class Program
             }
             catch
             {
-                ws.Dispose();
+                ws?.Dispose();
                 try
                 {
                     if (!process.HasExited)
@@ -2017,6 +1999,78 @@ internal static partial class Program
                 process.Dispose();
                 throw;
             }
+        }
+
+        internal static async Task<ClientWebSocket> ConnectScannerSocketWithRetryAsync(
+            Uri uri,
+            Func<bool> hasExited,
+            Func<int> getExitCode,
+            TimeSpan handshakeTimeout,
+            CancellationToken token,
+            TimeSpan? retryDelay = null)
+        {
+            var effectiveRetryDelay = retryDelay ?? TimeSpan.FromMilliseconds(250);
+            Exception? last = null;
+            var handshakeWatch = Stopwatch.StartNew();
+            while (handshakeWatch.Elapsed < handshakeTimeout)
+            {
+                token.ThrowIfCancellationRequested();
+                if (hasExited())
+                {
+                    throw ChildExited(getExitCode());
+                }
+
+                var remainingBeforeAttempt = handshakeTimeout - handshakeWatch.Elapsed;
+                if (remainingBeforeAttempt <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                var attemptWs = new ClientWebSocket();
+                try
+                {
+                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    attemptCts.CancelAfter(remainingBeforeAttempt);
+                    await attemptWs.ConnectAsync(uri, attemptCts.Token);
+                    if (attemptWs.State == WebSocketState.Open)
+                    {
+                        return attemptWs;
+                    }
+
+                    attemptWs.Dispose();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    attemptWs.Dispose();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    attemptWs.Dispose();
+                    last = ex;
+                    if (hasExited())
+                    {
+                        throw ChildExited(getExitCode());
+                    }
+
+                    var remaining = handshakeTimeout - handshakeWatch.Elapsed;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(remaining < effectiveRetryDelay ? remaining : effectiveRetryDelay, token);
+                }
+            }
+
+            var timeoutSeconds = Math.Max(1, (int)Math.Round(handshakeTimeout.TotalSeconds));
+            throw new HelperFailureException(
+                "child_handshake_timeout",
+                "launch",
+                "扫描器启动超时",
+                $"扫描器进程已启动，但 {timeoutSeconds} 秒内没有完成本地连接：{last?.Message}",
+                "请重试；如果问题持续，请打开日志查看启动阶段错误。",
+                retryable: true);
         }
 
         public async Task<bool> TrySendRawAsync(string json, CancellationToken token)
