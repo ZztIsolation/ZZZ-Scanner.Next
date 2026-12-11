@@ -1356,6 +1356,218 @@ internal static partial class Program
         }
     }
 
+    private static async Task TestCaptureHardeningGuardsAsync()
+    {
+        var manifestUri = new Uri("https://zzzcaculator.top/downloads/zzz-scanner/capture-manifest.json");
+        var helperVersion = new Version(1, 4, 0);
+
+        // 1. Validate optional nap + ports fields in manifest
+        var withNapAndPorts = ValidCaptureManifest();
+        withNapAndPorts.Nap = new CaptureDatamine
+        {
+            Version = "3.4.0",
+            Urls = ["https://zzzcaculator.top/downloads/zzz-scanner/nap-3.4.0.json"],
+            Sha256 = new string('d', 64),
+            Size = 1024,
+        };
+        withNapAndPorts.Ports = [20501, 20502];
+        CaptureSecurity.ValidateManifest(withNapAndPorts, manifestUri, helperVersion);
+
+        AssertThrows<InvalidDataException>(() =>
+        {
+            var badPorts = ValidCaptureManifest();
+            badPorts.Ports = [0];
+            CaptureSecurity.ValidateManifest(badPorts, manifestUri, helperVersion);
+        });
+
+        AssertThrows<InvalidDataException>(() =>
+        {
+            var emptyPorts = ValidCaptureManifest();
+            emptyPorts.Ports = [];
+            CaptureSecurity.ValidateManifest(emptyPorts, manifestUri, helperVersion);
+        });
+
+        var root = Path.Combine(Path.GetTempPath(), $"zzz-capture-hardening-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var zipBytes = CreateCaptureEngineZipBytes("zzz-capture-engine.exe", "hardened-engine-binary");
+            var zipSha = Sha256Hex(zipBytes);
+            var datamineBytes = TestUtf8NoBom.GetBytes("{\"version\":\"3.4.0\"}");
+            var datamineSha = Sha256Hex(datamineBytes);
+            var napBytes = TestUtf8NoBom.GetBytes("[{\"name\":\"TEST\",\"cmd_id\":1290,\"fields\":[]}]");
+            var napSha = Sha256Hex(napBytes);
+
+            var packageUrl = "https://zzzcaculator.top/downloads/zzz-scanner/capture/1.0.0/zzz-capture-engine.zip";
+            var datamineUrl = "https://zzzcaculator.top/downloads/zzz-scanner/capture/datamine-3.4.0.json";
+            var napUrl = "https://zzzcaculator.top/downloads/zzz-scanner/capture/nap-3.4.0.json";
+
+            var manifest = new CaptureManifest
+            {
+                SchemaVersion = 1,
+                LauncherMinVersion = "1.4.0",
+                EngineVersion = "1.0.0",
+                SupportedGameVersion = "3.4",
+                Status = CaptureManifestStatuses.Ready,
+                StatusMessage = "",
+                Support = new CaptureSupport
+                {
+                    Os = "windows",
+                    Architectures = ["x64"],
+                    MinWindowsBuild = 19041,
+                },
+                Package = new CapturePackage
+                {
+                    Id = "win-x64-pktmon",
+                    PackageUrls = [packageUrl],
+                    Sha256 = zipSha,
+                    Size = zipBytes.Length,
+                    ExpandedSize = Math.Max(zipBytes.Length, 1024),
+                    Entry = "zzz-capture-engine.exe",
+                },
+                Datamine = new CaptureDatamine
+                {
+                    Version = "3.4.0",
+                    Urls = [datamineUrl],
+                    Sha256 = datamineSha,
+                    Size = datamineBytes.Length,
+                },
+                Nap = new CaptureDatamine
+                {
+                    Version = "3.4.0",
+                    Urls = [napUrl],
+                    Sha256 = napSha,
+                    Size = napBytes.Length,
+                },
+                Ports = [20501, 20502],
+            };
+
+            using var handler = new MockCaptureHttpHandler(request =>
+            {
+                var uri = request.RequestUri!.AbsoluteUri;
+                if (uri == manifestUri.AbsoluteUri)
+                {
+                    var json = JsonSerializer.Serialize(manifest, CaptureJsonContext.Default.CaptureManifest);
+                    return MockCaptureHttpHandler.BytesResponse(TestUtf8NoBom.GetBytes(json), "application/json");
+                }
+                if (uri == packageUrl) return MockCaptureHttpHandler.BytesResponse(zipBytes, "application/zip");
+                if (uri == datamineUrl) return MockCaptureHttpHandler.BytesResponse(datamineBytes, "application/json");
+                if (uri == napUrl) return MockCaptureHttpHandler.BytesResponse(napBytes, "application/json");
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+            using var http = new HttpClient(handler);
+            var launcher = new FakeCaptureProcessLauncher();
+            var now = new DateTimeOffset(2026, 12, 11, 10, 0, 0, TimeSpan.Zero);
+            using var manager = new CaptureProcessManager(new CaptureManagerOptions
+            {
+                CaptureRoot = root,
+                ResolveManifestUrl = () => manifestUri,
+                HttpClient = http,
+                SystemInfoProvider = () => new CaptureSystemInfo(true, 26100, Architecture.X64, Architecture.X64),
+                ProcessLauncher = launcher,
+                Clock = () => now,
+                LeaseInterval = TimeSpan.FromMilliseconds(40),
+                StatusPollInterval = TimeSpan.FromMilliseconds(25),
+                GracefulStopTimeout = TimeSpan.FromMilliseconds(120),
+            });
+
+            var ensured = await manager.EnsureCaptureAsync("req-ensure-nap", false, (_, _) => Task.CompletedTask, CancellationToken.None);
+            AssertTrue(ensured.Ready);
+
+            // 2. Verify --nap and --ports passed and integrity forwarded in CaptureSnapshotEvent
+            var snapshotTcs = new TaskCompletionSource<CaptureSnapshotEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.OnSnapshot = (evt, _) =>
+            {
+                snapshotTcs.TrySetResult(evt);
+                return Task.CompletedTask;
+            };
+
+            var handle1 = new FakeCaptureProcessHandle();
+            CaptureProcessLaunchRequest? capturedRequest = null;
+            launcher.OnStart = request =>
+            {
+                capturedRequest = request;
+                return handle1;
+            };
+
+            var started1 = await manager.StartCaptureAsync("req-nap-run", CaptureModes.Once, CaptureRegions.CN, () => false, CancellationToken.None);
+            AssertTrue(capturedRequest is not null);
+            AssertTrue(capturedRequest!.Arguments.Contains("--nap ", StringComparison.Ordinal));
+            AssertTrue(capturedRequest.Arguments.Contains("--ports 20501,20502", StringComparison.Ordinal));
+            AssertTrue(!string.IsNullOrWhiteSpace(capturedRequest.NapPath) && File.Exists(capturedRequest.NapPath));
+
+            var taskDir1 = Path.Combine(manager.TasksRoot, started1.TaskId);
+            var snapText = "{\"format\":\"zzz-calculator-account-snapshot\",\"version\":1,\"driveDiscs\":[]}";
+            var snapSha = WriteSnapshotJson(taskDir1, snapText);
+            using var integrityDoc = JsonDocument.Parse("{\"complete\":false,\"allThreeLoaded\":false,\"settledByTimeout\":true,\"missedPackets\":2,\"kcpGapsSkipped\":1,\"kcpBacklogOverflows\":0,\"missingCategories\":[\"agents\"]}");
+            WriteStatusJson(taskDir1, new CaptureEngineStatus
+            {
+                ProtocolVersion = 1,
+                TaskId = started1.TaskId,
+                Seq = 1,
+                Phase = CapturePhases.Succeeded,
+                SnapshotSeq = 1,
+                SnapshotFile = "snapshot.json",
+                SnapshotSha256 = snapSha,
+                Integrity = integrityDoc.RootElement.Clone(),
+            });
+
+            var receivedSnap = await snapshotTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            AssertTrue(receivedSnap.Integrity.HasValue);
+            AssertTrue(!receivedSnap.Integrity!.Value.GetProperty("complete").GetBoolean());
+            AssertEqual(2, receivedSnap.Integrity.Value.GetProperty("missedPackets").GetInt32());
+            handle1.Exit(0);
+            await WaitUntilAsync(() => !manager.IsCaptureActive, TimeSpan.FromSeconds(3));
+
+            // 3. Stop timeout lingering race: stuck engine blocks immediate re-start with capture_engine_stopping until it exits.
+            var stuckHandle = new FakeCaptureProcessHandle();
+            launcher.OnStart = _ => stuckHandle;
+            var started2 = await manager.StartCaptureAsync("req-stuck", CaptureModes.Once, CaptureRegions.Auto, () => false, CancellationToken.None);
+            await manager.StopCaptureAsync("req-stop-stuck", started2.TaskId, "user_requested", CancellationToken.None);
+
+            CaptureFailureException? stoppingEx = null;
+            try
+            {
+                await manager.StartCaptureAsync("req-restart-too-soon", CaptureModes.Once, CaptureRegions.Auto, () => false, CancellationToken.None);
+            }
+            catch (CaptureFailureException ex)
+            {
+                stoppingEx = ex;
+            }
+            AssertTrue(stoppingEx is not null);
+            AssertEqual("capture_engine_stopping", stoppingEx!.Code);
+
+            // Once stuck handle actually exits, starting a new capture succeeds (and test AV Win32 225 error!).
+            stuckHandle.Exit(0);
+            launcher.OnStart = _ => throw new Win32Exception(225, "Operation did not complete successfully because the file contains a virus.");
+            CaptureFailureException? avEx = null;
+            try
+            {
+                await manager.StartCaptureAsync("req-av-block", CaptureModes.Once, CaptureRegions.Auto, () => false, CancellationToken.None);
+            }
+            catch (CaptureFailureException ex)
+            {
+                avEx = ex;
+            }
+            AssertTrue(avEx is not null);
+            AssertEqual("capture_engine_blocked_by_av", avEx!.Code);
+            AssertEqual("225", avEx.Details["win32ErrorCode"]);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(root))
+                {
+                    Directory.Delete(root, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
     private static async Task<ReadyCaptureManagerFixture> CreateReadyCaptureManagerAsync(
         string root,
         ICaptureProcessLauncher launcher,

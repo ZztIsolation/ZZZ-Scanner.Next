@@ -80,6 +80,7 @@ internal static partial class Program
             ("capture ensure and manifest statuses", TestCaptureEnsureAndManifestStatusesAsync),
             ("capture process manager once and live", TestCaptureProcessManagerOnceAndLiveAsync),
             ("capture process manager security and failures", TestCaptureProcessManagerSecurityAndFailuresAsync),
+            ("capture hardening guards (nap, ports, integrity, stop race, AV)", TestCaptureHardeningGuardsAsync),
             ("Helper WebSocket v5 capture integration", TestHelperWebSocketV5IntegrationAsync),
             ("typed Scanner failure contract", TestScannerFailureContractAsync),
             ("WebSocket origin and token handshake", TestWebSocketHandshakeAsync),

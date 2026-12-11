@@ -37,8 +37,10 @@ internal sealed class CaptureProcessManager : IDisposable
     private string? _installedSupportedGameVersion;
     private string? _installedEntryPath;
     private string? _installedDataminePath;
+    private string? _installedNapPath;
     private CaptureTaskState? _activeTask;
     private CaptureTaskSession? _activeSession;
+    private LingeringCaptureEngine? _lingeringEngine;
     private CaptureSnapshotEvent? _latestSnapshot;
     private bool _disposed;
 
@@ -49,6 +51,7 @@ internal sealed class CaptureProcessManager : IDisposable
         CaptureRoot = Path.Combine(DataRoot, "capture");
         DownloadsRoot = Path.Combine(CaptureRoot, ".downloads");
         DatamineRoot = Path.Combine(CaptureRoot, ".datamine");
+        NapRoot = Path.Combine(CaptureRoot, ".nap");
         TasksRoot = Path.Combine(DataRoot, "capture-tasks");
 
         if (_options.HttpClient is not null)
@@ -76,6 +79,7 @@ internal sealed class CaptureProcessManager : IDisposable
     public string CaptureRoot { get; }
     public string DownloadsRoot { get; }
     public string DatamineRoot { get; }
+    public string NapRoot { get; }
     public string TasksRoot { get; }
 
     public Func<CaptureStatusEvent, CancellationToken, Task>? OnStatus { get; set; }
@@ -118,13 +122,15 @@ internal sealed class CaptureProcessManager : IDisposable
             activeTask = CloneTaskState(_activeTask);
         }
 
-        var support = CaptureSecurity.EvaluateSystemSupport(_systemInfoProvider(), manifest?.Support);
+        var systemInfo = _systemInfoProvider();
+        var support = CaptureSecurity.EvaluateSystemSupport(systemInfo, manifest?.Support);
         var hasInstalledEntry = !string.IsNullOrWhiteSpace(installedEntryPath) && File.Exists(installedEntryPath);
 
         return new CaptureState
         {
             Supported = support.Supported,
             UnsupportedReason = support.UnsupportedReason,
+            WindowsBuild = systemInfo.IsWindows ? systemInfo.WindowsBuild : null,
             InstalledVersion = hasInstalledEntry ? installedVersion : null,
             SupportedGameVersion = !string.IsNullOrWhiteSpace(manifest?.SupportedGameVersion)
                 ? manifest.SupportedGameVersion
@@ -248,6 +254,8 @@ internal sealed class CaptureProcessManager : IDisposable
                     throw CreateCaptureBusyException("当前抓包任务正在运行，无法修复抓包引擎。");
                 }
 
+                ThrowIfLingeringEngineActive();
+
                 SafeDeleteFile(packagePath);
                 SafeDeleteFile(packagePath + ".download");
                 SafeDeleteDirectory(installDir);
@@ -259,7 +267,8 @@ internal sealed class CaptureProcessManager : IDisposable
                 {
                     await CaptureSecurity.VerifyInstalledEngineAsync(installDir, package, manifest.EngineVersion, token);
                     var dataminePath = await EnsureDatamineAsync(manifestUrl, manifest.Datamine, requestId, forceRepair: false, report, token);
-                    CommitInstalledEngine(manifest, package, entryPath, dataminePath);
+                    var napPath = await EnsureNapAsync(manifestUrl, manifest.Nap, requestId, forceRepair: false, report, token);
+                    CommitInstalledEngine(manifest, package, entryPath, dataminePath, napPath);
                     await report(new CaptureEnsureProgress
                     {
                         RequestId = requestId,
@@ -290,6 +299,8 @@ internal sealed class CaptureProcessManager : IDisposable
             {
                 throw CreateCaptureBusyException("当前抓包任务正在运行，无法更新或安装抓包引擎。");
             }
+
+            ThrowIfLingeringEngineActive();
 
             var packageReady = false;
             if (File.Exists(packagePath))
@@ -428,7 +439,8 @@ internal sealed class CaptureProcessManager : IDisposable
             SafeDeleteFile(packagePath);
 
             var installedDataminePath = await EnsureDatamineAsync(manifestUrl, manifest.Datamine, requestId, forceRepair, report, token);
-            CommitInstalledEngine(manifest, package, entryPath, installedDataminePath);
+            var installedNapPath = await EnsureNapAsync(manifestUrl, manifest.Nap, requestId, forceRepair, report, token);
+            CommitInstalledEngine(manifest, package, entryPath, installedDataminePath, installedNapPath);
             PruneInactiveEngineVersions(manifest.EngineVersion);
 
             await report(new CaptureEnsureProgress
@@ -488,7 +500,9 @@ internal sealed class CaptureProcessManager : IDisposable
             string? installedVersion;
             string? executablePath;
             string? dataminePath;
+            string? napPath;
             bool captureActive;
+            LingeringCaptureEngine? lingering;
 
             lock (_stateLock)
             {
@@ -496,7 +510,9 @@ internal sealed class CaptureProcessManager : IDisposable
                 installedVersion = _installedVersion;
                 executablePath = _installedEntryPath;
                 dataminePath = _installedDataminePath;
+                napPath = _installedNapPath;
                 captureActive = _activeSession is not null || CapturePhases.IsActive(_activeTask?.Phase);
+                lingering = PruneAndGetLingeringEngineLocked();
             }
 
             var support = CaptureSecurity.EvaluateSystemSupport(_systemInfoProvider(), manifest?.Support);
@@ -525,6 +541,11 @@ internal sealed class CaptureProcessManager : IDisposable
             if (captureActive)
             {
                 throw CreateCaptureBusyException("当前已有抓包任务正在进行，请勿重复启动。");
+            }
+
+            if (lingering is not null)
+            {
+                throw CreateLingeringEngineException(lingering);
             }
 
             if (manifest is null)
@@ -580,6 +601,17 @@ internal sealed class CaptureProcessManager : IDisposable
                     retryable: true);
             }
 
+            if (manifest.Nap is not null && (string.IsNullOrWhiteSpace(napPath) || !File.Exists(napPath)))
+            {
+                throw new CaptureFailureException(
+                    "capture_not_installed",
+                    "prepare",
+                    "抓包协议混淆表缺失",
+                    "抓包引擎所需的 nap.json 文件缺失，请重新准备抓包引擎。",
+                    "请重新执行 ensure_capture 修复抓包引擎。",
+                    retryable: true);
+            }
+
             EnsureWritableDirectory(TasksRoot);
             var taskId = Guid.NewGuid().ToString("D");
             var taskDir = HelperSecurity.ResolvePathWithinRoot(TasksRoot, taskId);
@@ -590,7 +622,16 @@ internal sealed class CaptureProcessManager : IDisposable
             await WriteAtomicTextAsync(leasePath, taskId, token);
 
             var activeDataminePath = manifest.Datamine is not null ? dataminePath : null;
-            var arguments = CaptureSecurity.BuildEngineArguments(taskDir, taskId, normalizedRegion, normalizedMode, activeDataminePath);
+            var activeNapPath = manifest.Nap is not null ? napPath : null;
+            var activePorts = manifest.Ports is { Count: > 0 } ? manifest.Ports : null;
+            var arguments = CaptureSecurity.BuildEngineArguments(
+                taskDir,
+                taskId,
+                normalizedRegion,
+                normalizedMode,
+                activeDataminePath,
+                activeNapPath,
+                activePorts);
             var launchRequest = new CaptureProcessLaunchRequest(
                 ExecutablePath: executablePath,
                 Arguments: arguments,
@@ -601,7 +642,9 @@ internal sealed class CaptureProcessManager : IDisposable
                 Region: normalizedRegion,
                 DataminePath: activeDataminePath,
                 UseShellExecute: true,
-                Verb: "runas");
+                Verb: "runas",
+                NapPath: activeNapPath,
+                Ports: activePorts);
 
             ICaptureProcessHandle processHandle;
             try
@@ -618,6 +661,22 @@ internal sealed class CaptureProcessManager : IDisposable
                     "你取消了 Windows 管理员权限授权，抓包引擎未启动，本地库存未发生变化。",
                     "抓包模式需要 Windows 管理员权限以启用原生 pktmon，请重新启动抓包并在 UAC 弹窗中点击“是”；也可改用屏幕扫描（OCR）。",
                     retryable: true,
+                    innerException: ex);
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode is 225 or 5 or 1260)
+            {
+                SafeDeleteFile(leasePath);
+                throw new CaptureFailureException(
+                    "capture_engine_blocked_by_av",
+                    "launch",
+                    "抓包程序可能被安全软件拦截",
+                    $"系统拒绝运行抓包引擎（Win32 错误 {ex.NativeErrorCode}），通常是 Windows Defender、360 或火绒误拦截了未签名的提权抓包程序。",
+                    "请检查安全软件拦截记录并将抓包引擎目录加入白名单后重试；如不想调整安全设置，可直接改用无需管理员权限的屏幕扫描（OCR）。",
+                    retryable: true,
+                    new Dictionary<string, string>
+                    {
+                        ["win32ErrorCode"] = ex.NativeErrorCode.ToString(),
+                    },
                     innerException: ex);
             }
             catch (Exception ex) when (ex is not CaptureFailureException)
@@ -772,6 +831,11 @@ internal sealed class CaptureProcessManager : IDisposable
         }
 
         _disposed = true;
+        lock (_stateLock)
+        {
+            _lingeringEngine?.Dispose();
+            _lingeringEngine = null;
+        }
         if (_ownsHttpClient)
         {
             _http.Dispose();
@@ -794,11 +858,20 @@ internal sealed class CaptureProcessManager : IDisposable
             HelperLog.Write($"CAPTURE_CANCEL_WRITE_FAILED taskId={session.TaskId} error={ex.Message}");
         }
 
+        var processExited = false;
         try
         {
             var processExitTask = session.ProcessHandle.WaitForExitAsync(_options.GracefulStopTimeout, token);
             var timeoutTask = Task.Delay(_options.GracefulStopTimeout, token);
-            await Task.WhenAny(processExitTask, session.TerminalTcs.Task, timeoutTask);
+            var winner = await Task.WhenAny(processExitTask, session.TerminalTcs.Task, timeoutTask);
+            if (winner == processExitTask)
+            {
+                processExited = await processExitTask;
+            }
+            else if (session.ProcessHandle.TryGetHasExited(out var exitedNow))
+            {
+                processExited = exitedNow;
+            }
         }
         catch (OperationCanceledException)
         {
@@ -814,6 +887,22 @@ internal sealed class CaptureProcessManager : IDisposable
         try { await session.LeaseTask; } catch { }
         try { await session.MonitorTask; } catch { }
 
+        if (!processExited && session.ProcessHandle.TryGetHasExited(out var exitedAfterLoops))
+        {
+            processExited = exitedAfterLoops;
+        }
+
+        LingeringCaptureEngine? trackedLingering = null;
+        if (!processExited)
+        {
+            var detached = session.DetachProcessHandle();
+            if (detached is not null)
+            {
+                trackedLingering = new LingeringCaptureEngine(session.TaskId, detached, _clock());
+                HelperLog.Write($"CAPTURE_ENGINE_STOP_LINGERING taskId={session.TaskId} pid={detached.ProcessId?.ToString() ?? "unknown"} reason={reason}");
+            }
+        }
+
         lock (_stateLock)
         {
             if (ReferenceEquals(_activeSession, session))
@@ -821,10 +910,54 @@ internal sealed class CaptureProcessManager : IDisposable
                 _activeSession = null;
                 _activeTask = null;
             }
+
+            if (trackedLingering is not null)
+            {
+                _lingeringEngine?.Dispose();
+                _lingeringEngine = trackedLingering;
+            }
         }
 
         session.Dispose();
-        HelperLog.Write($"CAPTURE_ENGINE_STOPPED taskId={session.TaskId} reason={reason}");
+        if (trackedLingering is not null)
+        {
+            _ = MonitorLingeringEngineExitAsync(trackedLingering);
+        }
+
+        HelperLog.Write($"CAPTURE_ENGINE_STOPPED taskId={session.TaskId} reason={reason} lingering={trackedLingering is not null}");
+    }
+
+    private async Task MonitorLingeringEngineExitAsync(LingeringCaptureEngine lingering)
+    {
+        try
+        {
+            await lingering.ProcessHandle.WaitForExitAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            var shouldClear = false;
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_lingeringEngine, lingering))
+                {
+                    if ((lingering.ProcessHandle.TryGetHasExited(out var exited) && exited)
+                        || _clock() - lingering.StoppedAt >= TimeSpan.FromSeconds(20))
+                    {
+                        _lingeringEngine = null;
+                        shouldClear = true;
+                    }
+                }
+            }
+
+            if (shouldClear)
+            {
+                lingering.Dispose();
+                HelperLog.Write($"CAPTURE_ENGINE_LINGERING_CLEARED taskId={lingering.TaskId}");
+            }
+        }
     }
 
     private async Task RunLeaseLoopAsync(CaptureTaskSession session)
@@ -1073,6 +1206,7 @@ internal sealed class CaptureProcessManager : IDisposable
                 _activeTask.ImmediateTraffic = status.ImmediateTraffic;
                 _activeTask.PacketCount = status.PacketCount;
                 _activeTask.Counts = status.Counts?.Clone();
+                _activeTask.Integrity = status.Integrity?.Clone();
                 _activeTask.Seq = status.Seq;
                 _activeTask.UpdatedAt = updatedAt;
             }
@@ -1092,6 +1226,7 @@ internal sealed class CaptureProcessManager : IDisposable
                 ImmediateTraffic = status.ImmediateTraffic,
                 PacketCount = status.PacketCount,
                 Counts = status.Counts?.Clone(),
+                Integrity = status.Integrity?.Clone(),
                 Seq = status.Seq,
                 SnapshotSeq = status.SnapshotSeq,
                 UpdatedAt = updatedAt,
@@ -1126,6 +1261,7 @@ internal sealed class CaptureProcessManager : IDisposable
                     SnapshotBytes = verified.SizeBytes,
                     CapturedAt = _clock(),
                     Counts = status.Counts?.Clone(),
+                    Integrity = status.Integrity?.Clone(),
                     Snapshot = verified.Snapshot,
                 };
 
@@ -1222,7 +1358,7 @@ internal sealed class CaptureProcessManager : IDisposable
             "CAPTURE_TIMEOUT" => (
                 "抓包等待超时",
                 "监听超过 3 分钟仍未检测到游戏进入街区，已自动停止。",
-                "请先点击开始抓包，再打开游戏并点击进入街区；也可以直接使用屏幕扫描（OCR）。"),
+                "请先点击开始抓包，再打开游戏并点击进入街区；如果开启了网易 UU / 雷神 / 奇游等加速器（进程代理模式）或 VPN/TUN，部分模式会遮蔽游戏端口流量，可临时关闭加速后重试，或直接使用屏幕扫描（OCR）。"),
             "IN_TOWN_TIMEOUT" => (
                 "未检测到重新登录",
                 "检测到游戏一直在街区内，等待期间未退回登录页重新进入，已自动停止。",
@@ -1446,6 +1582,84 @@ internal sealed class CaptureProcessManager : IDisposable
         MoveCompletedFile(downloadPath, dataminePath);
         PruneInactiveDatamineVersions(datamine.Version);
         return dataminePath;
+    }
+
+    private async Task<string?> EnsureNapAsync(
+        Uri manifestUrl,
+        CaptureDatamine? nap,
+        string requestId,
+        bool forceRepair,
+        Func<CaptureEnsureProgress, CancellationToken, Task> report,
+        CancellationToken token)
+    {
+        if (nap is null)
+        {
+            return null;
+        }
+
+        EnsureWritableDirectory(NapRoot);
+        var versionDir = HelperSecurity.ResolvePathWithinRoot(NapRoot, nap.Version);
+        var napPath = HelperSecurity.ResolvePathWithinRoot(versionDir, CaptureSecurity.NapFileName);
+
+        if (forceRepair)
+        {
+            SafeDeleteDirectory(versionDir);
+        }
+
+        if (!forceRepair && File.Exists(napPath))
+        {
+            try
+            {
+                await CaptureSecurity.VerifyInstalledNapAsync(napPath, nap, token);
+                return napPath;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                SafeDeleteFile(napPath);
+            }
+        }
+
+        Directory.CreateDirectory(versionDir);
+        var downloadPath = HelperSecurity.ResolvePathWithinRoot(
+            DownloadsRoot,
+            $"nap-{nap.Version}.json");
+        SafeDeleteFile(downloadPath);
+
+        await DownloadAndVerifyArtifactAsync(
+            manifestUrl,
+            nap.Urls,
+            downloadPath,
+            nap.Size,
+            nap.Sha256,
+            nap.Version,
+            "nap",
+            "capture nap",
+            "正在下载抓包协议混淆表...",
+            "抓包协议混淆表下载完成。",
+            requestId,
+            report,
+            token);
+
+        try
+        {
+            await CaptureSecurity.VerifyInstalledNapAsync(downloadPath, nap, token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            SafeDeleteFile(downloadPath);
+            throw new CaptureFailureException(
+                "capture_datamine_corrupt",
+                "checksum",
+                "抓包协议混淆表校验失败",
+                ex.Message,
+                "请重试下载；如果问题持续，请打开日志目录。",
+                retryable: true,
+                innerException: ex);
+        }
+
+        MoveCompletedFile(downloadPath, napPath);
+        PruneInactiveNapVersions(nap.Version);
+        return napPath;
     }
 
     private async Task<CaptureManifest?> DownloadManifestAsync(Uri url, CancellationToken token)
@@ -1716,7 +1930,8 @@ internal sealed class CaptureProcessManager : IDisposable
         CaptureManifest manifest,
         CapturePackage package,
         string entryPath,
-        string? dataminePath)
+        string? dataminePath,
+        string? napPath)
     {
         var record = new CaptureActiveEngineRecord
         {
@@ -1725,6 +1940,7 @@ internal sealed class CaptureProcessManager : IDisposable
             PackageId = package.Id,
             Entry = package.Entry,
             DatamineFile = dataminePath is not null ? Path.GetRelativePath(CaptureRoot, dataminePath) : null,
+            NapFile = napPath is not null ? Path.GetRelativePath(CaptureRoot, napPath) : null,
         };
 
         Directory.CreateDirectory(CaptureRoot);
@@ -1737,6 +1953,7 @@ internal sealed class CaptureProcessManager : IDisposable
             _installedSupportedGameVersion = manifest.SupportedGameVersion;
             _installedEntryPath = entryPath;
             _installedDataminePath = dataminePath;
+            _installedNapPath = napPath;
         }
     }
 
@@ -1776,6 +1993,16 @@ internal sealed class CaptureProcessManager : IDisposable
                 }
             }
 
+            string? napPath = null;
+            if (!string.IsNullOrWhiteSpace(record.NapFile))
+            {
+                var candidate = HelperSecurity.ResolvePathWithinRoot(CaptureRoot, record.NapFile);
+                if (File.Exists(candidate))
+                {
+                    napPath = candidate;
+                }
+            }
+
             lock (_stateLock)
             {
                 _installedVersion = record.EngineVersion;
@@ -1784,6 +2011,7 @@ internal sealed class CaptureProcessManager : IDisposable
                     : record.SupportedGameVersion;
                 _installedEntryPath = entryPath;
                 _installedDataminePath = dataminePath;
+                _installedNapPath = napPath;
             }
         }
         catch (Exception ex)
@@ -1878,6 +2106,85 @@ internal sealed class CaptureProcessManager : IDisposable
 
             SafeDeleteDirectory(dir);
         }
+    }
+
+    private void PruneInactiveNapVersions(string activeNapVersion)
+    {
+        if (!Directory.Exists(NapRoot))
+        {
+            return;
+        }
+
+        foreach (var dir in Directory.EnumerateDirectories(NapRoot))
+        {
+            var name = Path.GetFileName(dir);
+            if (string.Equals(name, activeNapVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            SafeDeleteDirectory(dir);
+        }
+    }
+
+    private LingeringCaptureEngine? PruneAndGetLingeringEngineLocked()
+    {
+        var lingering = _lingeringEngine;
+        if (lingering is null)
+        {
+            return null;
+        }
+
+        if (lingering.ProcessHandle.TryGetHasExited(out var exited))
+        {
+            if (exited)
+            {
+                _lingeringEngine = null;
+                lingering.Dispose();
+                return null;
+            }
+
+            return lingering;
+        }
+
+        // If handle status cannot be queried, release after the engine lease expiry window (20s).
+        if (_clock() - lingering.StoppedAt >= TimeSpan.FromSeconds(20))
+        {
+            _lingeringEngine = null;
+            lingering.Dispose();
+            return null;
+        }
+
+        return lingering;
+    }
+
+    private void ThrowIfLingeringEngineActive()
+    {
+        LingeringCaptureEngine? lingering;
+        lock (_stateLock)
+        {
+            lingering = PruneAndGetLingeringEngineLocked();
+        }
+
+        if (lingering is not null)
+        {
+            throw CreateLingeringEngineException(lingering);
+        }
+    }
+
+    private static CaptureFailureException CreateLingeringEngineException(LingeringCaptureEngine lingering)
+    {
+        return new CaptureFailureException(
+            "capture_engine_stopping",
+            "capture",
+            "上一个抓包引擎正在退出",
+            "上一个抓包进程仍在释放 Windows 系统网络监听，请稍候几秒后再试。",
+            "通常 3~15 秒内会自动完成释放；如长时间未释放，可重启本机助手或改用屏幕扫描（OCR）。",
+            retryable: true,
+            new Dictionary<string, string>
+            {
+                ["previousTaskId"] = lingering.TaskId,
+            });
     }
 
     private CaptureReadyResponse BuildReadyResponse(string requestId, bool ready)
@@ -1981,6 +2288,7 @@ internal sealed class CaptureProcessManager : IDisposable
             ImmediateTraffic = source.ImmediateTraffic,
             PacketCount = source.PacketCount,
             Counts = source.Counts?.Clone(),
+            Integrity = source.Integrity?.Clone(),
             Seq = source.Seq,
             SnapshotSeq = source.SnapshotSeq,
             StartedAt = source.StartedAt,
@@ -2156,10 +2464,37 @@ internal sealed class CaptureProcessManager : IDisposable
         long LastRejectedSnapshotSeq,
         bool ReachedTerminal);
 
+    private sealed class LingeringCaptureEngine : IDisposable
+    {
+        private int _disposed;
+
+        public LingeringCaptureEngine(string taskId, ICaptureProcessHandle processHandle, DateTimeOffset stoppedAt)
+        {
+            TaskId = taskId;
+            ProcessHandle = processHandle;
+            StoppedAt = stoppedAt;
+        }
+
+        public string TaskId { get; }
+        public ICaptureProcessHandle ProcessHandle { get; }
+        public DateTimeOffset StoppedAt { get; }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            ProcessHandle.Dispose();
+        }
+    }
+
     private sealed class CaptureTaskSession : IDisposable
     {
         private int _stopRequested;
         private int _disposed;
+        private ICaptureProcessHandle? _ownedProcessHandle;
 
         public CaptureTaskSession(
             string taskId,
@@ -2175,6 +2510,7 @@ internal sealed class CaptureProcessManager : IDisposable
             Region = region;
             StartedAt = startedAt;
             ProcessHandle = processHandle;
+            _ownedProcessHandle = processHandle;
         }
 
         public string TaskId { get; }
@@ -2192,6 +2528,11 @@ internal sealed class CaptureProcessManager : IDisposable
 
         public void MarkStopRequested() => Volatile.Write(ref _stopRequested, 1);
 
+        public ICaptureProcessHandle? DetachProcessHandle()
+        {
+            return Interlocked.Exchange(ref _ownedProcessHandle, null);
+        }
+
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -2201,7 +2542,7 @@ internal sealed class CaptureProcessManager : IDisposable
 
             LeaseCts.Dispose();
             PollCts.Dispose();
-            ProcessHandle.Dispose();
+            Interlocked.Exchange(ref _ownedProcessHandle, null)?.Dispose();
         }
     }
 }
@@ -2223,6 +2564,7 @@ internal static class CaptureErrors
             InvalidDataException => phase == "manifest" ? "capture_manifest_invalid" : "capture_package_corrupt",
             IOException => "capture_install_failed",
             Win32Exception win32 when win32.NativeErrorCode == 1223 => "uac_rejected",
+            Win32Exception win32 when win32.NativeErrorCode is 225 or 5 or 1260 => "capture_engine_blocked_by_av",
             _ => $"capture_{phase}_failed",
         };
 
@@ -2232,6 +2574,11 @@ internal static class CaptureErrors
         if (retryable)
         {
             actions.Add(new HelperErrorAction { Kind = "retry", Label = "重试" });
+        }
+
+        if (code is "capture_engine_blocked_by_av" or "capture_engine_stopping" or "uac_rejected")
+        {
+            actions.Add(new HelperErrorAction { Kind = "switch_to_ocr", Label = "切换到屏幕扫描（OCR）" });
         }
 
         if (code is "capture_package_corrupt" or "capture_install_failed" or "capture_install_access_denied" or "capture_not_installed")
@@ -2278,6 +2625,8 @@ internal static class CaptureErrors
         "unsupported_arch" => "当前系统架构不支持原生抓包",
         "scanner_busy" => "OCR 扫描正在进行",
         "capture_busy" => "已有抓包任务正在运行",
+        "capture_engine_stopping" => "上一个抓包引擎正在退出",
+        "capture_engine_blocked_by_av" => "抓包程序可能被安全软件拦截",
         "capture_manifest_unreachable" => "无法获取抓包引擎版本信息",
         "capture_manifest_invalid" => "抓包引擎版本信息无效",
         "capture_download_failed" => "抓包引擎下载失败",
@@ -2291,6 +2640,8 @@ internal static class CaptureErrors
         "unsupported_os" or "unsupported_arch" => "请使用屏幕扫描（OCR）。",
         "scanner_busy" => "请先停止或等待当前 OCR 扫描完成后再启动抓包。",
         "capture_busy" => "请等待当前抓包任务完成，或先停止当前任务。",
+        "capture_engine_stopping" => "请等待几秒后重试；如长时间未释放，可重启本机助手或改用屏幕扫描（OCR）。",
+        "capture_engine_blocked_by_av" => "请检查安全软件拦截记录并将抓包引擎加入白名单后重试，或改用屏幕扫描（OCR）。",
         _ => "请重试；如果问题持续，请打开日志并提供诊断编号。",
     };
 }

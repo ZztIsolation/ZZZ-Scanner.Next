@@ -114,6 +114,8 @@ internal sealed class CaptureManifest
     public CaptureSupport? Support { get; set; }
     public CapturePackage? Package { get; set; }
     public CaptureDatamine? Datamine { get; set; }
+    public CaptureDatamine? Nap { get; set; }
+    public List<int>? Ports { get; set; }
 }
 
 internal sealed class CaptureSupport
@@ -152,6 +154,10 @@ internal sealed class CaptureInstallReceipt
     public string? DatamineSha256 { get; set; }
     public string? DatamineFile { get; set; }
     public long? DatamineSize { get; set; }
+    public string? NapVersion { get; set; }
+    public string? NapSha256 { get; set; }
+    public string? NapFile { get; set; }
+    public long? NapSize { get; set; }
 }
 
 internal sealed class CaptureInstalledFile
@@ -168,6 +174,7 @@ internal sealed class CaptureActiveEngineRecord
     public string PackageId { get; set; } = "";
     public string Entry { get; set; } = "";
     public string? DatamineFile { get; set; }
+    public string? NapFile { get; set; }
 }
 
 internal sealed record CaptureSystemInfo(
@@ -185,6 +192,7 @@ internal sealed class CaptureState
 {
     public bool Supported { get; set; }
     public string? UnsupportedReason { get; set; }
+    public int? WindowsBuild { get; set; }
     public string? InstalledVersion { get; set; }
     public string? SupportedGameVersion { get; set; }
     public string? ManifestStatus { get; set; }
@@ -203,6 +211,7 @@ internal sealed class CaptureTaskState
     public bool ImmediateTraffic { get; set; }
     public long PacketCount { get; set; }
     public JsonElement? Counts { get; set; }
+    public JsonElement? Integrity { get; set; }
     public long Seq { get; set; }
     public long SnapshotSeq { get; set; }
     public DateTimeOffset StartedAt { get; set; }
@@ -223,6 +232,7 @@ internal sealed class CaptureEngineStatus
     public bool ImmediateTraffic { get; set; }
     public long PacketCount { get; set; }
     public JsonElement? Counts { get; set; }
+    public JsonElement? Integrity { get; set; }
     public DateTimeOffset? UpdatedAt { get; set; }
     public long SnapshotSeq { get; set; }
     public string? SnapshotFile { get; set; }
@@ -294,6 +304,7 @@ internal sealed class CaptureStatusEvent
     public bool ImmediateTraffic { get; set; }
     public long PacketCount { get; set; }
     public JsonElement? Counts { get; set; }
+    public JsonElement? Integrity { get; set; }
     public long Seq { get; set; }
     public long SnapshotSeq { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
@@ -313,6 +324,7 @@ internal sealed class CaptureSnapshotEvent
     public long SnapshotBytes { get; set; }
     public DateTimeOffset CapturedAt { get; set; }
     public JsonElement? Counts { get; set; }
+    public JsonElement? Integrity { get; set; }
     public JsonElement Snapshot { get; set; }
 }
 
@@ -348,7 +360,9 @@ internal sealed record CaptureProcessLaunchRequest(
     string Region,
     string? DataminePath,
     bool UseShellExecute,
-    string Verb);
+    string Verb,
+    string? NapPath = null,
+    IReadOnlyList<int>? Ports = null);
 
 internal interface ICaptureProcessHandle : IDisposable
 {

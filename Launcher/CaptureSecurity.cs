@@ -14,6 +14,8 @@ internal static class CaptureSecurity
     public const string SnapshotFileName = "snapshot.json";
     public const string InstallReceiptFileName = ".install-receipt.json";
     public const string DatamineFileName = "datamine.json";
+    public const string NapFileName = "nap.json";
+    public const int MaxConfiguredPorts = 8;
     public const string UnsupportedWindowsBuildReason =
         "当前 Windows 版本低于 10 (2004 / Build 19041)，不支持原生 pktmon 抓包，请使用屏幕扫描（OCR）。";
 
@@ -127,6 +129,16 @@ internal static class CaptureSecurity
         {
             ValidateDatamine(manifest.Datamine, manifestUri);
         }
+
+        if (manifest.Nap is not null)
+        {
+            ValidateProtocolData(manifest.Nap, manifestUri, "nap");
+        }
+
+        if (manifest.Ports is not null)
+        {
+            ValidatePorts(manifest.Ports);
+        }
     }
 
     public static void ValidatePackage(CapturePackage package, Uri manifestUri)
@@ -171,35 +183,56 @@ internal static class CaptureSecurity
 
     public static void ValidateDatamine(CaptureDatamine datamine, Uri manifestUri)
     {
-        if (!IsSafeDatamineVersion(datamine.Version))
+        ValidateProtocolData(datamine, manifestUri, "datamine");
+    }
+
+    public static void ValidateProtocolData(CaptureDatamine artifact, Uri manifestUri, string label)
+    {
+        if (!IsSafeDatamineVersion(artifact.Version))
         {
-            throw new InvalidDataException($"Capture datamine version is invalid: {datamine.Version}.");
+            throw new InvalidDataException($"Capture {label} version is invalid: {artifact.Version}.");
         }
 
-        if (datamine.Size <= 0)
+        if (artifact.Size <= 0)
         {
-            throw new InvalidDataException("Capture datamine size must be positive.");
+            throw new InvalidDataException($"Capture {label} size must be positive.");
         }
 
-        if (!HelperSecurity.IsSha256(datamine.Sha256))
+        if (!HelperSecurity.IsSha256(artifact.Sha256))
         {
-            throw new InvalidDataException("Capture datamine sha256 must be a 64-character hexadecimal digest.");
+            throw new InvalidDataException($"Capture {label} sha256 must be a 64-character hexadecimal digest.");
         }
 
-        if (datamine.Urls.Count == 0)
+        if (artifact.Urls.Count == 0)
         {
-            throw new InvalidDataException("Capture datamine does not contain a URL.");
+            throw new InvalidDataException($"Capture {label} does not contain a URL.");
         }
 
-        foreach (var rawUrl in datamine.Urls)
+        foreach (var rawUrl in artifact.Urls)
         {
             if (string.IsNullOrWhiteSpace(rawUrl)
                 || !Uri.TryCreate(manifestUri, rawUrl.Trim(), out var resolved))
             {
-                throw new InvalidDataException($"Capture datamine URL is invalid: {rawUrl}");
+                throw new InvalidDataException($"Capture {label} URL is invalid: {rawUrl}");
             }
 
-            HelperSecurity.EnsureTrustedDownloadUri(resolved, "capture datamine");
+            HelperSecurity.EnsureTrustedDownloadUri(resolved, $"capture {label}");
+        }
+    }
+
+    public static void ValidatePorts(IReadOnlyList<int> ports)
+    {
+        if (ports.Count == 0 || ports.Count > MaxConfiguredPorts)
+        {
+            throw new InvalidDataException($"Capture manifest ports must contain between 1 and {MaxConfiguredPorts} UDP port entries.");
+        }
+
+        foreach (var port in ports)
+        {
+            if (port is < 1 or > 65535)
+            {
+                throw new InvalidDataException($"Capture manifest port is out of valid UDP range (1..65535): {port}.");
+            }
         }
     }
 
@@ -231,7 +264,9 @@ internal static class CaptureSecurity
         string taskId,
         string region,
         string mode,
-        string? dataminePath)
+        string? dataminePath,
+        string? napPath = null,
+        IReadOnlyList<int>? ports = null)
     {
         if (!IsSafeTaskId(taskId))
         {
@@ -254,6 +289,19 @@ internal static class CaptureSecurity
         {
             var escapedDatamine = EscapeArgumentValue(Path.GetFullPath(dataminePath));
             arguments += $" --datamine \"{escapedDatamine}\"";
+        }
+
+        if (!string.IsNullOrWhiteSpace(napPath))
+        {
+            var escapedNap = EscapeArgumentValue(Path.GetFullPath(napPath));
+            arguments += $" --nap \"{escapedNap}\"";
+        }
+
+        if (ports is { Count: > 0 })
+        {
+            ValidatePorts(ports);
+            var distinctPorts = ports.Distinct().ToList();
+            arguments += $" --ports {string.Join(",", distinctPorts)}";
         }
 
         return arguments;
@@ -487,6 +535,30 @@ internal static class CaptureSecurity
         await VerifyFileSha256Async(dataminePath, expectedDatamine.Sha256, "Capture datamine checksum mismatch.", token);
         var bytes = await File.ReadAllBytesAsync(dataminePath, token);
         using var _ = JsonDocument.Parse(bytes);
+    }
+
+    public static async Task VerifyInstalledNapAsync(
+        string napPath,
+        CaptureDatamine expectedNap,
+        CancellationToken token)
+    {
+        if (!File.Exists(napPath))
+        {
+            throw new InvalidDataException("Capture nap file is missing.");
+        }
+
+        if (new FileInfo(napPath).Length != expectedNap.Size)
+        {
+            throw new InvalidDataException("Capture nap size mismatch.");
+        }
+
+        await VerifyFileSha256Async(napPath, expectedNap.Sha256, "Capture nap checksum mismatch.", token);
+        var bytes = await File.ReadAllBytesAsync(napPath, token);
+        using var doc = JsonDocument.Parse(bytes);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+        {
+            throw new InvalidDataException("Capture nap file must be a non-empty JSON array.");
+        }
     }
 
     public static async Task<VerifiedCaptureSnapshot> ReadAndVerifySnapshotAsync(
