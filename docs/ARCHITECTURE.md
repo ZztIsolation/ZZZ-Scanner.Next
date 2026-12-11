@@ -46,6 +46,11 @@ Helper 协议 v2 用固定错误码和结构化 `scan_error` 返回阶段、用�
 诊断编号。网页可调用 `repair_scanner`、`restart_scanner_elevated`、`open_log_folder` 和 `get_diagnostics`；
 端口占用或协议注册失败等尚未建立浏览器连接的错误由原生 Windows 对话框显示错误码和日志位置。
 
+Helper 1.4.0 起将协议升级至 v5，在原有 OCR 扫描编排之外新增受管抓包能力（`capabilities` 声明 `packet-capture`）：
+- 按 `capture-manifest.json`（schema v1）校验 `launcherMinVersion`、`status`（`ready` / `updating` / `disabled`）、Windows 系统版本、SHA-256、压缩/展开体积与单文件入口 `zzz-capture-engine.exe`，仅在受管数据目录内安装与更新抓包引擎。
+- 抓包任务由 Helper 触发一次性 UAC 提权启动引擎，将引擎的状态事件（`waiting_login` / `capturing` / `packetCount`）、快照结果与摘要转发给网页，并与 OCR 扫描共享全局互斥锁（同一时刻只允许运行其一）；会话结束、取消或异常退出时负责终止引擎子进程并确保不遗留后台捕获。
+- 在无 .NET Desktop Runtime 的干净 Windows 机器上冷启动 self-contained OCR 子进程时，内部 WebSocket 握手采用 45 秒墙钟预算（`Stopwatch`），避免首次解压/加载慢触发误超时。
+
 ## Resolution Strategy
 
 1.0.51 的默认下行事务为 `WheelVerified + SelectionAnchorMode.Verify`：以标准 `-120` 滚轮输入推进，追踪同一选中盘从屏幕行 r0 到 r1 的变化，在光标移开后至少两帧一致且网格稳定才提交一行。两行越界与可靠结构冲突均停止。选中框通过左右竖边几何与唯一性识别，复用同一张外扩网格帧。结构复核使用真实行距的卡片内部区域；旧四等分行签名保留给 off/回退。有可靠锚点时不以滑块微小位移决定行数，缺失锚点的 verify 事务才使用旧判定；strict 禁止回退。旧 `NativeEdgeClick` 仅保留为 CLI 对照路径，下面关于旧版本自动补位的描述属于历史行为，不代表当前游戏。
