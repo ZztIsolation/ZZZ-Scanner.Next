@@ -1954,7 +1954,13 @@ internal static partial class Program
             {
                 var uri = new Uri($"ws://127.0.0.1:{port}/ws/{childToken}");
                 Exception? last = null;
-                for (var attempt = 0; attempt < 80; attempt++)
+                // Cold-starting the self-contained OCR scanner + ONNX runtime on a clean
+                // Windows 11 machine (especially during first-run Defender scanning) can
+                // exceed 20s; use a wall-clock 45s budget while still exiting immediately
+                // once connected or if the child exits.
+                var handshakeTimeout = TimeSpan.FromSeconds(45);
+                var handshakeWatch = Stopwatch.StartNew();
+                while (handshakeWatch.Elapsed < handshakeTimeout)
                 {
                     token.ThrowIfCancellationRequested();
                     if (process.HasExited)
@@ -1970,7 +1976,12 @@ internal static partial class Program
                     catch (Exception ex)
                     {
                         last = ex;
-                        await Task.Delay(250, token);
+                        var remaining = handshakeTimeout - handshakeWatch.Elapsed;
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            break;
+                        }
+                        await Task.Delay(remaining < TimeSpan.FromMilliseconds(250) ? remaining : TimeSpan.FromMilliseconds(250), token);
                     }
                 }
 
@@ -1980,7 +1991,7 @@ internal static partial class Program
                         "child_handshake_timeout",
                         "launch",
                         "扫描器启动超时",
-                        $"扫描器进程已启动，但 20 秒内没有完成本地连接：{last?.Message}",
+                        $"扫描器进程已启动，但 45 秒内没有完成本地连接：{last?.Message}",
                         "请重试；如果问题持续，请打开日志查看启动阶段错误。",
                         retryable: true);
                 }
