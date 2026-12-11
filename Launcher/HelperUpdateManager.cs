@@ -19,11 +19,14 @@ internal static partial class HelperUpdateManager
         HelperSecurity.EnsureTrustedDownloadUri(manifestUri, "Helper update manifest");
         await report(new HelperUpdateProgress { Stage = "manifest", Message = "正在检查扫描助手更新..." }, token);
 
-        using var http = new HttpClient();
-        using var manifestResponse = await http.GetAsync(manifestUri, token);
-        HelperSecurity.EnsureTrustedDownloadUri(
-            manifestResponse.RequestMessage?.RequestUri ?? manifestUri,
-            "Helper update manifest redirect");
+        using var http = HelperSecurity.CreateTrustedHttpClient();
+        using var manifestResponse = await HelperSecurity.SendWithTrustedRedirectsAsync(
+            http,
+            manifestUri,
+            uri => new HttpRequestMessage(HttpMethod.Get, uri),
+            HttpCompletionOption.ResponseContentRead,
+            "Helper update manifest",
+            token);
         manifestResponse.EnsureSuccessStatusCode();
         var manifest = await JsonSerializer.DeserializeAsync(
             await manifestResponse.Content.ReadAsStreamAsync(token),
@@ -144,14 +147,23 @@ internal static partial class HelperUpdateManager
         {
             return;
         }
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
-        if (existingBytes > 0)
-        {
-            request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-        }
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? uri, "Helper update redirect");
+        using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+            http,
+            uri,
+            hopUri =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, hopUri);
+                req.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+                if (existingBytes > 0)
+                {
+                    req.Headers.Range = new RangeHeaderValue(existingBytes, null);
+                }
+
+                return req;
+            },
+            HttpCompletionOption.ResponseHeadersRead,
+            "Helper update package",
+            token);
         response.EnsureSuccessStatusCode();
         var appending = existingBytes > 0 && response.StatusCode == System.Net.HttpStatusCode.PartialContent;
         if (appending && response.Content.Headers.ContentRange?.From != existingBytes)

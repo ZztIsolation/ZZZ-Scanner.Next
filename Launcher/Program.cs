@@ -18,8 +18,9 @@ namespace ZZZScannerHelper;
 internal static partial class Program
 {
     private const string ServiceName = "zzz-scanner-helper";
-    internal const string HelperVersion = "1.3.1";
-    internal const int ProtocolVersion = 4;
+    internal const string HelperVersion = "1.4.0";
+    internal const int ProtocolVersion = 5;
+    internal static readonly string[] DefaultCapabilities = ["ocr-scan", "packet-capture"];
     private const int HelperPort = 22355;
     private const string ProtocolName = "zzz-scanner";
     private const string ManifestPath = "/downloads/zzz-scanner/manifest.json";
@@ -159,13 +160,17 @@ internal static partial class Program
         }
     }
 
-    private sealed class HelperServer : IDisposable
+    internal sealed class HelperServer : IDisposable
     {
-        private readonly HttpClient _http = new();
+        private readonly HttpClient _http = HelperSecurity.CreateTrustedHttpClient();
         private readonly HttpListener _listener = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _tokens = new(StringComparer.Ordinal);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, BrowserSession> _sessions = new();
         private readonly SemaphoreSlim _ensureGate = new(1, 1);
         private readonly HelperStorageManager _storage = new();
+        private readonly CaptureProcessManager _capture;
+        private readonly int _port;
+        private readonly Func<Uri>? _manifestUrlOverride;
         private ScannerManifest? _manifest;
         private ScannerPackage? _selectedPackage;
         private HelperEnvironmentSnapshot? _environment;
@@ -174,10 +179,22 @@ internal static partial class Program
         private string? _activePackageId;
         private string? _activePackageMode;
         private string? _launchOrigin;
+        private int _activeOcrScans;
         private bool _disposed;
 
         public HelperServer(string? launchOrigin)
+            : this(launchOrigin, HelperPort, null, null)
         {
+        }
+
+        internal HelperServer(
+            string? launchOrigin,
+            int port,
+            CaptureManagerOptions? captureOptions = null,
+            Func<Uri>? manifestUrlOverride = null)
+        {
+            _port = port > 0 ? port : throw new ArgumentOutOfRangeException(nameof(port));
+            _manifestUrlOverride = manifestUrlOverride;
             var active = _storage.LoadActiveRuntime();
             if (active is not null)
             {
@@ -190,11 +207,51 @@ internal static partial class Program
             {
                 _launchOrigin = launchOrigin;
             }
+
+            var effectiveCaptureOptions = captureOptions is null
+                ? new CaptureManagerOptions
+                {
+                    ResolveManifestUrl = ResolveCaptureManifestUrl,
+                }
+                : new CaptureManagerOptions
+                {
+                    CaptureRoot = captureOptions.CaptureRoot,
+                    ResolveManifestUrl = captureOptions.ResolveManifestUrl ?? ResolveCaptureManifestUrl,
+                    HttpClient = captureOptions.HttpClient,
+                    SystemInfoProvider = captureOptions.SystemInfoProvider,
+                    ProcessLauncher = captureOptions.ProcessLauncher,
+                    Clock = captureOptions.Clock,
+                    LeaseInterval = captureOptions.LeaseInterval,
+                    StatusPollInterval = captureOptions.StatusPollInterval,
+                    GracefulStopTimeout = captureOptions.GracefulStopTimeout,
+                    TaskRetentionAge = captureOptions.TaskRetentionAge,
+                    MaxRetainedTaskDirectories = captureOptions.MaxRetainedTaskDirectories,
+                    HelperVersionOverride = captureOptions.HelperVersionOverride,
+                };
+
+            _capture = new CaptureProcessManager(effectiveCaptureOptions);
+            _capture.OnStatus = (payload, ct) => BroadcastCaptureEventAsync("capture_status", payload, ct);
+            _capture.OnSnapshot = (payload, ct) => BroadcastCaptureEventAsync("capture_snapshot", payload, ct);
+            _capture.OnError = (payload, ct) => BroadcastCaptureEventAsync("capture_error", payload, ct);
+        }
+
+        internal CaptureProcessManager Capture => _capture;
+        public bool IsCaptureActive => _capture.IsCaptureActive;
+        public bool IsOcrScanActive => Volatile.Read(ref _activeOcrScans) > 0;
+
+        internal void IncrementOcrScan() => Interlocked.Increment(ref _activeOcrScans);
+
+        internal void DecrementOcrScan() => Interlocked.Decrement(ref _activeOcrScans);
+
+        internal IDisposable SimulateActiveOcrScanForTesting()
+        {
+            IncrementOcrScan();
+            return new OcrScanTestLease(this);
         }
 
         public async Task RunAsync(CancellationToken token)
         {
-            _listener.Prefixes.Add($"http://127.0.0.1:{HelperPort}/");
+            _listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
             _listener.Start();
             HelperInstallationManager.CompletePendingUpdate();
             while (!token.IsCancellationRequested)
@@ -300,8 +357,25 @@ internal static partial class Program
             }
 
             var wsContext = await context.AcceptWebSocketAsync(null);
+            var sessionId = Guid.NewGuid();
             await using var session = new BrowserSession(this, wsContext.WebSocket);
-            await session.RunAsync(token);
+            _sessions[sessionId] = session;
+            try
+            {
+                await session.RunAsync(token);
+            }
+            finally
+            {
+                _sessions.TryRemove(sessionId, out _);
+            }
+        }
+
+        private async Task BroadcastCaptureEventAsync(string cmd, object payload, CancellationToken token)
+        {
+            foreach (var session in _sessions.Values)
+            {
+                await session.TrySendEventAsync(cmd, payload, token);
+            }
         }
 
         private HelperInfoResponse HelperInfo()
@@ -311,9 +385,21 @@ internal static partial class Program
                 Service = ServiceName,
                 Version = HelperVersion,
                 ProtocolVersion = ProtocolVersion,
+                Capabilities = [.. DefaultCapabilities],
                 Scanner = CurrentScannerState(),
+                Capture = CurrentCaptureState(),
                 HelperUpdate = HelperInstallationManager.CurrentPendingUpdate(),
             };
+        }
+
+        public CaptureState CurrentCaptureState()
+        {
+            return _capture.CurrentState();
+        }
+
+        public Task ShutdownCaptureAsync()
+        {
+            return _capture.ShutdownAsync();
         }
 
         public ScannerState CurrentScannerState()
@@ -359,6 +445,11 @@ internal static partial class Program
         public Uri ResolveHelperManifestUrl()
         {
             return new Uri(ResolveManifestUrl(), "helper-manifest.json");
+        }
+
+        public Uri ResolveCaptureManifestUrl()
+        {
+            return new Uri(ResolveManifestUrl(), "capture-manifest.json");
         }
 
         public async Task EnsureScannerAsync(
@@ -588,6 +679,13 @@ internal static partial class Program
 
         private Uri ResolveManifestUrl()
         {
+            if (_manifestUrlOverride is not null)
+            {
+                var overrideUri = _manifestUrlOverride();
+                HelperSecurity.EnsureTrustedDownloadUri(overrideUri, "manifest");
+                return overrideUri;
+            }
+
             var baseUrl = Environment.GetEnvironmentVariable("ZZZ_SCANNER_DOWNLOAD_BASE");
             if (string.IsNullOrWhiteSpace(baseUrl))
             {
@@ -629,8 +727,13 @@ internal static partial class Program
 
         private async Task<ScannerManifest?> DownloadManifestAsync(Uri url, CancellationToken token)
         {
-            using var response = await _http.GetAsync(url, token);
-            HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? url, "manifest redirect");
+            using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+                _http,
+                url,
+                uri => new HttpRequestMessage(HttpMethod.Get, uri),
+                HttpCompletionOption.ResponseHeadersRead,
+                "manifest",
+                token);
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(token);
             return await JsonSerializer.DeserializeAsync(stream, HelperJsonContext.Default.ScannerManifest, token);
@@ -668,14 +771,23 @@ internal static partial class Program
 
                 try
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    if (existingBytes > 0)
-                    {
-                        request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-                    }
+                    var rangeOffset = existingBytes;
+                    using var response = await HelperSecurity.SendWithTrustedRedirectsAsync(
+                        _http,
+                        url,
+                        uri =>
+                        {
+                            var request = new HttpRequestMessage(HttpMethod.Get, uri);
+                            if (rangeOffset > 0)
+                            {
+                                request.Headers.Range = new RangeHeaderValue(rangeOffset, null);
+                            }
 
-                    using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-                    HelperSecurity.EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? url, "package redirect");
+                            return request;
+                        },
+                        HttpCompletionOption.ResponseHeadersRead,
+                        "package",
+                        token);
                     if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
                         && expectedSize > 0
                         && existingBytes == expectedSize)
@@ -959,7 +1071,21 @@ internal static partial class Program
             }
 
             _listener.Close();
+            _capture.Dispose();
             _http.Dispose();
+        }
+
+        private sealed class OcrScanTestLease(HelperServer server) : IDisposable
+        {
+            private int _disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    server.DecrementOcrScan();
+                }
+            }
         }
     }
 
@@ -984,7 +1110,9 @@ internal static partial class Program
                 Service = ServiceName,
                 Version = HelperVersion,
                 ProtocolVersion = ProtocolVersion,
+                Capabilities = [.. DefaultCapabilities],
                 Scanner = _server.CurrentScannerState(),
+                Capture = _server.CurrentCaptureState(),
                 HelperUpdate = HelperInstallationManager.CurrentPendingUpdate(),
             }, token);
 
@@ -1017,14 +1145,26 @@ internal static partial class Program
                 }
                 catch (Exception ex)
                 {
-                    _scanActivity.Finish();
+                    FinishOcrScan();
                     await SendAsync("scan_error", HelperErrors.FromException(ex, "prepare"), CancellationToken.None);
                 }
             }
         }
 
+        public async Task TrySendEventAsync(string cmd, object? data, CancellationToken token)
+        {
+            try
+            {
+                await SendAsync(cmd, data, token);
+            }
+            catch
+            {
+            }
+        }
+
         public async ValueTask DisposeAsync()
         {
+            FinishOcrScan();
             if (_scanner is not null)
             {
                 await _scanner.DisposeAsync();
@@ -1082,7 +1222,9 @@ internal static partial class Program
                         HelperVersion = HelperVersion,
                         ProtocolVersion = ProtocolVersion,
                         LogDirectory = HelperLog.DirectoryPath,
+                        Capabilities = [.. DefaultCapabilities],
                         Scanner = _server.CurrentScannerState(),
+                        Capture = _server.CurrentCaptureState(),
                         HelperUpdate = HelperInstallationManager.CurrentPendingUpdate(),
                     }, token);
                     break;
@@ -1154,6 +1296,7 @@ internal static partial class Program
                         }, token);
                         if (preparation.UpdateAvailable)
                         {
+                            await _server.ShutdownCaptureAsync();
                             HelperInstallationManager.LaunchPreparedUpdate(preparation.ExecutablePath);
                             await Task.Delay(250, CancellationToken.None);
                             Environment.Exit(0);
@@ -1181,7 +1324,12 @@ internal static partial class Program
                     break;
 
                 case "scan_req":
-                    _scanActivity.Start();
+                    if (_server.IsCaptureActive)
+                    {
+                        await SendAsync("scan_error", CreateCaptureBusyScanError(), token);
+                        break;
+                    }
+                    StartOcrScan();
                     await EnsureScannerProcessAsync(token);
                     if (_scanner is not null)
                     {
@@ -1192,6 +1340,13 @@ internal static partial class Program
                         {
                             await ScannerExitedAsync(_scanner.ExitCodeOrUnknown, CancellationToken.None);
                         }
+                    }
+                    break;
+
+                case "start_scan":
+                    if (_server.IsCaptureActive)
+                    {
+                        await SendAsync("scan_error", CreateCaptureBusyScanError(), token);
                     }
                     break;
 
@@ -1211,6 +1366,95 @@ internal static partial class Program
                         await ScannerExitedAsync(-1, CancellationToken.None);
                     }
                     break;
+
+                case "ensure_capture":
+                {
+                    var captureRequestId = RequestId(envelope.Data);
+                    try
+                    {
+                        var forceRepair = BoolProperty(envelope.Data, "forceRepair");
+                        var result = await _server.Capture.EnsureCaptureAsync(
+                            captureRequestId,
+                            forceRepair,
+                            (progress, ct) => SendAsync("capture_ensure_progress", progress, ct),
+                            token);
+                        await SendAsync("capture_ready", result, token);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        await SendAsync(
+                            "capture_error",
+                            CaptureErrors.FromException(ex, "prepare", captureRequestId),
+                            CancellationToken.None);
+                    }
+                    break;
+                }
+
+                case "start_capture":
+                {
+                    var captureRequestId = RequestId(envelope.Data);
+                    try
+                    {
+                        var mode = NullableStringProperty(envelope.Data, "mode");
+                        var region = NullableStringProperty(envelope.Data, "region");
+                        await _server.Capture.StartCaptureAsync(
+                            captureRequestId,
+                            mode,
+                            region,
+                            () => _server.IsOcrScanActive,
+                            token,
+                            onStarted: (started, ct) => SendAsync("capture_started", started, ct));
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        await SendAsync(
+                            "capture_error",
+                            CaptureErrors.FromException(ex, "launch", captureRequestId),
+                            CancellationToken.None);
+                    }
+                    break;
+                }
+
+                case "stop_capture":
+                {
+                    var captureRequestId = RequestId(envelope.Data);
+                    try
+                    {
+                        var taskId = NullableStringProperty(envelope.Data, "taskId");
+                        var stopped = await _server.Capture.StopCaptureAsync(
+                            captureRequestId,
+                            taskId,
+                            "user_requested",
+                            token);
+                        await SendAsync("capture_stopped", stopped, token);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        await SendAsync(
+                            "capture_error",
+                            CaptureErrors.FromException(ex, "stop", captureRequestId),
+                            CancellationToken.None);
+                    }
+                    break;
+                }
+
+                case "get_capture_status":
+                {
+                    var captureRequestId = RequestId(envelope.Data);
+                    try
+                    {
+                        var statusResult = _server.Capture.GetStatusResult(captureRequestId);
+                        await SendAsync("capture_status_result", statusResult, token);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        await SendAsync(
+                            "capture_error",
+                            CaptureErrors.FromException(ex, "status", captureRequestId),
+                            CancellationToken.None);
+                    }
+                    break;
+                }
             }
         }
 
@@ -1304,8 +1548,64 @@ internal static partial class Program
         {
             return data.ValueKind == JsonValueKind.Object
                 && data.TryGetProperty(name, out var value)
+                && value.ValueKind == JsonValueKind.String
                 ? value.GetString() ?? ""
                 : "";
+        }
+
+        private static string? NullableStringProperty(JsonElement data, string name)
+        {
+            if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty(name, out var value))
+            {
+                return null;
+            }
+
+            return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+
+        private static bool BoolProperty(JsonElement data, string name)
+        {
+            return data.ValueKind == JsonValueKind.Object
+                && data.TryGetProperty(name, out var value)
+                && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+                && value.GetBoolean();
+        }
+
+        private void StartOcrScan()
+        {
+            if (_scanActivity.TryStart())
+            {
+                _server.IncrementOcrScan();
+            }
+        }
+
+        private bool FinishOcrScan()
+        {
+            if (_scanActivity.Finish())
+            {
+                _server.DecrementOcrScan();
+                return true;
+            }
+
+            return false;
+        }
+
+        private static HelperErrorMessage CreateCaptureBusyScanError()
+        {
+            return new HelperErrorMessage
+            {
+                Code = "capture_busy",
+                Phase = "scan",
+                Title = "抓包任务正在进行",
+                Message = "当前已有抓包任务正在运行，无法同时启动屏幕扫描（OCR）。",
+                Remedy = "请先停止或等待当前抓包任务完成，再启动 OCR 扫描。",
+                Retryable = true,
+                Actions =
+                [
+                    new HelperErrorAction { Kind = "retry_scan", Label = "重试扫描" },
+                    new HelperErrorAction { Kind = "open_logs", Label = "打开日志目录" },
+                ],
+            };
         }
 
         private static void OpenLogFolder()
@@ -1335,7 +1635,7 @@ internal static partial class Program
                     : root.TryGetProperty("Cmd", out var upperCmd) ? upperCmd.GetString() : null;
                 if (cmd is "scan_complete" or "scan_error")
                 {
-                    _scanActivity.Finish();
+                    FinishOcrScan();
                 }
             }
             catch
@@ -1348,7 +1648,7 @@ internal static partial class Program
 
         private async Task ScannerExitedAsync(int exitCode, CancellationToken token)
         {
-            if (!_scanActivity.Finish() || _browser.State != WebSocketState.Open)
+            if (!FinishOcrScan() || _browser.State != WebSocketState.Open)
             {
                 return;
             }
@@ -1376,7 +1676,7 @@ internal static partial class Program
 
         private async Task ScannerTransportFailedAsync(Exception exception, CancellationToken token)
         {
-            if (!_scanActivity.Finish() || _browser.State != WebSocketState.Open)
+            if (!FinishOcrScan() || _browser.State != WebSocketState.Open)
             {
                 return;
             }
@@ -1441,6 +1741,11 @@ internal static partial class Program
         public void Start()
         {
             Volatile.Write(ref _active, 1);
+        }
+
+        public bool TryStart()
+        {
+            return Interlocked.Exchange(ref _active, 1) == 0;
         }
 
         public bool Finish()
@@ -1572,7 +1877,7 @@ internal static partial class Program
         }
     }
 
-    private sealed class ManagedScannerProcess : IAsyncDisposable
+    internal sealed class ManagedScannerProcess : IAsyncDisposable
     {
         private readonly ClientWebSocket _scannerWs;
         private readonly Process _process;
@@ -1658,41 +1963,20 @@ internal static partial class Program
                     innerException: ex);
             }
 
-            var ws = new ClientWebSocket();
+            ClientWebSocket? ws = null;
             try
             {
                 var uri = new Uri($"ws://127.0.0.1:{port}/ws/{childToken}");
-                Exception? last = null;
-                for (var attempt = 0; attempt < 80; attempt++)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (process.HasExited)
-                    {
-                        throw ChildExited(process.ExitCode);
-                    }
-
-                    try
-                    {
-                        await ws.ConnectAsync(uri, token);
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        last = ex;
-                        await Task.Delay(250, token);
-                    }
-                }
-
-                if (ws.State != WebSocketState.Open)
-                {
-                    throw new HelperFailureException(
-                        "child_handshake_timeout",
-                        "launch",
-                        "扫描器启动超时",
-                        $"扫描器进程已启动，但 20 秒内没有完成本地连接：{last?.Message}",
-                        "请重试；如果问题持续，请打开日志查看启动阶段错误。",
-                        retryable: true);
-                }
+                // Cold-starting the self-contained OCR scanner + ONNX runtime on a clean
+                // Windows 11 machine (especially during first-run Defender scanning) can
+                // exceed 20s; use a wall-clock 45s budget while still exiting immediately
+                // once connected or if the child exits.
+                ws = await ConnectScannerSocketWithRetryAsync(
+                    uri,
+                    () => process.HasExited,
+                    () => process.ExitCode,
+                    TimeSpan.FromSeconds(45),
+                    token);
 
                 var managed = new ManagedScannerProcess(ws, process, token);
                 managed.StartSupervisor(forward, onExited, onPumpFailed);
@@ -1700,7 +1984,7 @@ internal static partial class Program
             }
             catch
             {
-                ws.Dispose();
+                ws?.Dispose();
                 try
                 {
                     if (!process.HasExited)
@@ -1715,6 +1999,78 @@ internal static partial class Program
                 process.Dispose();
                 throw;
             }
+        }
+
+        internal static async Task<ClientWebSocket> ConnectScannerSocketWithRetryAsync(
+            Uri uri,
+            Func<bool> hasExited,
+            Func<int> getExitCode,
+            TimeSpan handshakeTimeout,
+            CancellationToken token,
+            TimeSpan? retryDelay = null)
+        {
+            var effectiveRetryDelay = retryDelay ?? TimeSpan.FromMilliseconds(250);
+            Exception? last = null;
+            var handshakeWatch = Stopwatch.StartNew();
+            while (handshakeWatch.Elapsed < handshakeTimeout)
+            {
+                token.ThrowIfCancellationRequested();
+                if (hasExited())
+                {
+                    throw ChildExited(getExitCode());
+                }
+
+                var remainingBeforeAttempt = handshakeTimeout - handshakeWatch.Elapsed;
+                if (remainingBeforeAttempt <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                var attemptWs = new ClientWebSocket();
+                try
+                {
+                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    attemptCts.CancelAfter(remainingBeforeAttempt);
+                    await attemptWs.ConnectAsync(uri, attemptCts.Token);
+                    if (attemptWs.State == WebSocketState.Open)
+                    {
+                        return attemptWs;
+                    }
+
+                    attemptWs.Dispose();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    attemptWs.Dispose();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    attemptWs.Dispose();
+                    last = ex;
+                    if (hasExited())
+                    {
+                        throw ChildExited(getExitCode());
+                    }
+
+                    var remaining = handshakeTimeout - handshakeWatch.Elapsed;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(remaining < effectiveRetryDelay ? remaining : effectiveRetryDelay, token);
+                }
+            }
+
+            var timeoutSeconds = Math.Max(1, (int)Math.Round(handshakeTimeout.TotalSeconds));
+            throw new HelperFailureException(
+                "child_handshake_timeout",
+                "launch",
+                "扫描器启动超时",
+                $"扫描器进程已启动，但 {timeoutSeconds} 秒内没有完成本地连接：{last?.Message}",
+                "请重试；如果问题持续，请打开日志查看启动阶段错误。",
+                retryable: true);
         }
 
         public async Task<bool> TrySendRawAsync(string json, CancellationToken token)
@@ -2024,7 +2380,9 @@ internal static partial class Program
         public string Service { get; set; } = "";
         public string Version { get; set; } = "";
         public int ProtocolVersion { get; set; }
+        public List<string> Capabilities { get; set; } = [];
         public ScannerState Scanner { get; set; } = new();
+        public CaptureState Capture { get; set; } = new();
         public HelperUpdateTransactionInfo? HelperUpdate { get; set; }
     }
 
@@ -2033,11 +2391,13 @@ internal static partial class Program
         public string Service { get; set; } = "";
         public string Version { get; set; } = "";
         public int ProtocolVersion { get; set; }
+        public List<string> Capabilities { get; set; } = [];
         public ScannerState Scanner { get; set; } = new();
+        public CaptureState Capture { get; set; } = new();
         public HelperUpdateTransactionInfo? HelperUpdate { get; set; }
     }
 
-    private sealed class ScannerState
+    internal sealed class ScannerState
     {
         public string? Version { get; set; }
         public bool Installed { get; set; }
@@ -2047,7 +2407,7 @@ internal static partial class Program
         public bool? DesktopRuntimeAvailable { get; set; }
     }
 
-    private sealed class LauncherProgress
+    internal sealed class LauncherProgress
     {
         public string Stage { get; set; } = "";
         public string Message { get; set; } = "";
@@ -2071,7 +2431,9 @@ internal static partial class Program
         public string HelperVersion { get; set; } = "";
         public int ProtocolVersion { get; set; }
         public string LogDirectory { get; set; } = "";
+        public List<string> Capabilities { get; set; } = [];
         public ScannerState Scanner { get; set; } = new();
+        public CaptureState Capture { get; set; } = new();
         public HelperUpdateTransactionInfo? HelperUpdate { get; set; }
     }
 
@@ -2126,6 +2488,24 @@ internal static partial class Program
     [JsonSerializable(typeof(HelperUpdateTransactionInfo))]
     [JsonSerializable(typeof(HelperUpdateCommitResponse))]
     [JsonSerializable(typeof(PongMessage))]
+    [JsonSerializable(typeof(CaptureManifest))]
+    [JsonSerializable(typeof(CaptureSupport))]
+    [JsonSerializable(typeof(CapturePackage))]
+    [JsonSerializable(typeof(CaptureDatamine))]
+    [JsonSerializable(typeof(CaptureInstallReceipt))]
+    [JsonSerializable(typeof(CaptureInstalledFile))]
+    [JsonSerializable(typeof(CaptureActiveEngineRecord))]
+    [JsonSerializable(typeof(CaptureState))]
+    [JsonSerializable(typeof(CaptureTaskState))]
+    [JsonSerializable(typeof(CaptureEngineStatus))]
+    [JsonSerializable(typeof(CaptureEnsureProgress))]
+    [JsonSerializable(typeof(CaptureReadyResponse))]
+    [JsonSerializable(typeof(CaptureStartedResponse))]
+    [JsonSerializable(typeof(CaptureStoppedResponse))]
+    [JsonSerializable(typeof(CaptureStatusEvent))]
+    [JsonSerializable(typeof(CaptureSnapshotEvent))]
+    [JsonSerializable(typeof(CaptureStatusResultResponse))]
+    [JsonSerializable(typeof(CaptureErrorMessage))]
     [JsonSourceGenerationOptions(
         PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,

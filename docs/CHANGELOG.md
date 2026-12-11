@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-11 Helper 1.4.0（协议 v5 抓包编排与冷启动超时放宽）
+
+- Helper 升级至 `1.4.0`（WebSocket 协议 v5，`capabilities` 新增 `packet-capture`），新增对 `capture-manifest.json`（schema v1）的拉取、SHA-256 与体积校验、受管安装、一次性 UAC 提权启动 `zzz-capture-engine.exe`、状态/快照转发、任务取消清理以及 OCR 与抓包全局互斥。
+- 将 self-contained OCR 子进程启动后的内部 WebSocket 握手等待由固定轮询 20 秒调整为墙钟 45 秒预算（`Stopwatch`），解决无 .NET Desktop Runtime 的干净 Win11 首次冷启动偶发 `child_handshake_timeout` 问题。
+- 既有 OCR 扫描流程、协议 v4 客户端兼容、NativeAOT 单文件分发与导出格式保持不变。
+
 ## 2026-12-02 1.0.53 新增 3.4 驱动盘名称目录
 
 - 基于 Scanner 1.0.52（`29aedf08`）发布，仅在驱动盘 OCR 名称纠错目录 `Data/drive_discs.json` 新增 3.4 版本两套驱动盘：**星之碑**（`34300`）与 **赤翼夜曲**（`34400`），并补充对应 `DriveDiscCleaner` 回归用例。
