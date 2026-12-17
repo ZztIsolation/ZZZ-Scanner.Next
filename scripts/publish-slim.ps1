@@ -93,11 +93,16 @@ if ($sourceDateEpoch -lt 0) {
 $reproducibleCreatedAt = [DateTimeOffset]::FromUnixTimeSeconds($sourceDateEpoch).ToUniversalTime().ToString("O")
 $immutableHelperSourceRevisions = @{
     "1.3.1" = "7f88ad9c0e8fbcf4baf0f9f39d51af4fa85b13f1"
+    "1.4.0" = "badf8ec40b2cfa2f2d5a2a96acd8b5d5afed57b1"
 }
 $immutableHelperArtifacts = @{
     "1.3.1" = [ordered]@{
         size = 8267264
         sha256 = "01f1b5abbe30ecae7668d6339f82eebe8d1c6f91a6dbbbaa8bba5582948ddd0d"
+    }
+    "1.4.0" = [ordered]@{
+        size = 9005056
+        sha256 = "09b2dc831e9489e831467ad42773d9c89f322cc3da56e122ca0bf0e322264a75"
     }
 }
 $helperSourceRevisionId = $immutableHelperSourceRevisions[$helperVersion]
