@@ -47,18 +47,26 @@ jobs:
         shell: pwsh
         run: dotnet run --project Tests/ZZZ-Scanner.Next.RegressionTests.csproj -c Release -p:NuGetAudit=false
 
-      - name: Verify frozen Helper 1.3.1 release asset
+      - name: Verify frozen Helper 1.4.0 release asset
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $release = gh release view helper-1.3.1 --json assets | ConvertFrom-Json
+          [xml]$helperProject = Get-Content "Launcher/ZZZ-Scanner.Helper.csproj"
+          $projectHelperVersion = $helperProject.Project.PropertyGroup |
+            ForEach-Object { [string]$_.Version } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -First 1
+          if ($projectHelperVersion -ne "1.4.0") {
+            throw "Helper project version is $projectHelperVersion; update windows-release.yml frozen Helper verification before publishing."
+          }
+          $release = gh release view helper-1.4.0 --json assets | ConvertFrom-Json
           $asset = $release.assets | Where-Object name -eq "ZZZ-Scanner-Helper.exe" | Select-Object -First 1
           if ($null -eq $asset) {
-            throw "Frozen Helper 1.3.1 asset is missing."
+            throw "Frozen Helper 1.4.0 asset is missing."
           }
-          if ($asset.size -ne 8267264 -or $asset.digest -ne "sha256:01f1b5abbe30ecae7668d6339f82eebe8d1c6f91a6dbbbaa8bba5582948ddd0d") {
-            throw "Frozen Helper 1.3.1 asset does not match the published size/SHA-256."
+          if ($asset.size -ne 9005056 -or $asset.digest -ne "sha256:09b2dc831e9489e831467ad42773d9c89f322cc3da56e122ca0bf0e322264a75") {
+            throw "Frozen Helper 1.4.0 asset does not match the published size/SHA-256."
           }
 
       - name: Publish dual Windows packages
