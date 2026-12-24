@@ -176,6 +176,10 @@ internal static class ScanDiagnosticDetails
         return new Dictionary<string, object?>
         {
             ["partial"] = snapshot.Partial,
+            ["taskComplete"] = false,
+            ["traversalComplete"] = snapshot.TraversalComplete,
+            ["outputDirectory"] = snapshot.OutputDirectory,
+            ["exportFile"] = snapshot.ExportFile,
             ["items"] = snapshot.Items,
             ["visited"] = snapshot.Visited,
             ["queued"] = snapshot.Queued,

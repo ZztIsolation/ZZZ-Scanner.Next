@@ -46,7 +46,7 @@
           "gridMinimumScore": 70,
           "layoutMinimumScore": 70,
           "countConsensusFrames": 2,
-          "countMaximumAttempts": 3,
+          "countMaximumAttempts": 5,
           "minimumInventoryCapacity": 100,
           "maximumInventoryCapacity": 9999,
           "monitorPollMilliseconds": 150,
@@ -94,7 +94,7 @@
         "statRowBackground": [255, 22, 22, 22]
       },
       "rectangles": {
-        "inventoryCount": [70, 120, 335, 160],
+        "inventoryCount": [70, 120, 380, 160],
         "listGridRect": [96, 208, 1312, 892],
         "rowAlignProbeRect": [100, 300, 1298, 860],
         "detailPanel": [1400, 258, 1850, 775],
@@ -158,7 +158,7 @@
           "gridMinimumScore": 70,
           "layoutMinimumScore": 70,
           "countConsensusFrames": 2,
-          "countMaximumAttempts": 3,
+          "countMaximumAttempts": 5,
           "minimumInventoryCapacity": 100,
           "maximumInventoryCapacity": 9999,
           "monitorPollMilliseconds": 150,
@@ -206,7 +206,7 @@
         "statRowBackground": [255, 22, 22, 22]
       },
       "rectangles": {
-        "inventoryCount": [70, 120, 335, 160],
+        "inventoryCount": [70, 120, 380, 160],
         "listGridRect": [96, 208, 1312, 892],
         "rowAlignProbeRect": [100, 300, 1298, 860],
         "detailPanel": [1400, 258, 1850, 775],

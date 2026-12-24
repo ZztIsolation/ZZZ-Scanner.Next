@@ -43,7 +43,8 @@ public enum PanelAcceptMode
 internal enum TargetVerificationKind
 {
     ChangedText,
-    IdenticalNeighborRoundTrip
+    IdenticalNeighborRoundTrip,
+    SingleDisc
 }
 
 internal static class TargetVerificationPolicy
@@ -89,8 +90,7 @@ public enum ProfileRoutingMode
 
 public static class ScanModeDefaults
 {
-    public static ScrollAcceptMode ScrollAccept(bool fastMode) =>
-        fastMode ? ScrollAcceptMode.EarlyOneRow : ScrollAcceptMode.Safe;
+    public static ScrollAcceptMode ScrollAccept(bool fastMode) => ScrollAcceptMode.Safe;
 
     public static PanelAcceptMode PanelAccept(bool fastMode) => PanelAcceptMode.Safe;
 
@@ -105,6 +105,7 @@ public static class ScanModeDefaults
         }
 
         options.PanelStabilityMode = PanelStabilityMode.TextCore;
+        options.ScrollAcceptMode = ScrollAcceptMode.Safe;
         options.PanelAcceptMode = PanelAcceptMode.Safe;
         options.PostScrollPanelAcceptMode = PostScrollPanelAcceptMode.Safe;
         options.PanelMinAcceptFloorMs = 120;
@@ -119,6 +120,7 @@ public sealed class ScanOptions
     public SelectionAnchorMode? SelectionAnchorMode { get; set; }
     public bool AnchorForceActive { get; set; }
     public int DebugInventoryCountDelta { get; set; }
+    internal bool DebugUnknownCount { get; set; }
     public const string DefaultProfileName = "ZZZ背包驱动盘-16比9";
     public const string FastProfileName = "ZZZ背包驱动盘-16比9-fast";
 
@@ -173,6 +175,9 @@ public sealed class ScanProgress
 
 public sealed class ScanSessionResult
 {
+    internal ScanOutcome Outcome { get; init; }
+    internal bool InventoryComplete => Outcome.InventoryComplete && Failed == 0
+        && Completed == Items.Count && Queued == Completed;
     public string OutputDirectory { get; init; } = "";
     public string ExportFile { get; init; } = "";
     public List<DriveDiscExport> Items { get; init; } = new();
@@ -190,6 +195,7 @@ public sealed class ScanRunCommand
     public SelectionAnchorMode? SelectionAnchorMode { get; set; }
     public bool AnchorForceActive { get; set; }
     public int DebugInventoryCountDelta { get; set; }
+    internal bool DebugUnknownCount { get; set; }
     public string ProcessName { get; set; } = "ZenlessZoneZero";
     public string ProfileName { get; set; } = ScanOptions.DefaultProfileName;
     public ScanTraversalMode TraversalMode { get; set; } = ScanTraversalMode.FromProfile;
@@ -229,6 +235,10 @@ public sealed class ScanRunCommand
 
 public sealed class ScanRunResult
 {
+    public bool Partial { get; set; }
+    public bool TraversalComplete { get; set; }
+    public bool TaskComplete { get; set; }
+    public string TerminationCode { get; set; } = "";
     public bool Success { get; set; }
     public string Status { get; set; } = "";
     public string OutputDirectory { get; set; } = "";
@@ -271,19 +281,10 @@ internal static class ScanEarlyStopPolicy
         bool cancellationRequested,
         bool hasStopReason)
     {
-        if (captureCompleted)
-        {
-            return ScanEarlyStopDisposition.None;
-        }
-
-        if (hasFailure && !cancellationRequested)
-        {
-            return ScanEarlyStopDisposition.DrainQueuedOcr;
-        }
-
-        return cancellationRequested || hasStopReason || !captureCompleted
-            ? ScanEarlyStopDisposition.DiscardQueuedOcr
-            : ScanEarlyStopDisposition.None;
+        if (cancellationRequested || hasStopReason && !hasFailure)
+            return ScanEarlyStopDisposition.DiscardQueuedOcr;
+        if (captureCompleted) return ScanEarlyStopDisposition.None;
+        return hasFailure ? ScanEarlyStopDisposition.DrainQueuedOcr : ScanEarlyStopDisposition.DiscardQueuedOcr;
     }
 }
 
@@ -296,10 +297,27 @@ internal sealed record ScanTerminalSnapshot(
     int Completed,
     int Failed,
     bool Partial,
-    string TerminationCode);
+    string TerminationCode, bool TraversalComplete = false);
 
 internal static class ScanRunResultFactory
 {
+    public static ScanRunResult FromSession(ScanSessionResult session) => new()
+    {
+        Success = session.Outcome.TaskComplete,
+        TaskComplete = session.Outcome.TaskComplete,
+        Status = session.Outcome.Status,
+        Partial = session.Outcome.Partial,
+        TraversalComplete = session.Outcome.TraversalComplete,
+        TerminationCode = session.Outcome.Code,
+        OutputDirectory = session.OutputDirectory,
+        ExportFile = session.ExportFile,
+        Items = session.Items.Count,
+        Visited = session.Visited,
+        Queued = session.Queued,
+        Completed = session.Completed,
+        Failed = session.Failed
+    };
+
     public static ScanRunResult FromFailure(Exception exception, string fallbackOutputDirectory)
     {
         var terminal = (exception as ScanSessionDiagnosticException)?.TerminalSnapshot;
@@ -307,6 +325,9 @@ internal static class ScanRunResultFactory
         {
             Success = false,
             Status = "failed",
+            Partial = true,
+            TraversalComplete = terminal?.TraversalComplete ?? false,
+            TerminationCode = terminal?.TerminationCode ?? "scan_failed",
             OutputDirectory = terminal?.OutputDirectory ?? fallbackOutputDirectory,
             ExportFile = terminal?.ExportFile ?? "",
             Items = terminal?.Items ?? 0,

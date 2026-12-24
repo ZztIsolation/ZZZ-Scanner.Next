@@ -46,7 +46,7 @@ public sealed partial class ScanController
         int visibleTopLogicalRow,
         bool forceActive,
         ScanLog scanLog,
-        CancellationToken token)
+        CancellationToken token, ViewportContinuity? continuity = null)
     {
         var expected = forceActive ? null : ResolveExpectedSelection(window, profile);
         var stopwatch = Stopwatch.StartNew();
@@ -64,6 +64,8 @@ public sealed partial class ScanController
                 var target = expected ?? new SelectionGridCell(3, profile.VisibleColumns);
                 var offset = profile.Point("driveDiscOffset");
                 var step = profile.Point("driveDiscStep");
+                if (continuity is not null)
+                    await continuity.CheckAsync(visibleTopLogicalRow, null, "rearm", token);
                 window.LeftClick(window.ToScreenPoint(new PointF(
                     offset.X + step.X * target.Column,
                     offset.Y + step.Y * target.Row)));
@@ -82,7 +84,10 @@ public sealed partial class ScanController
 
             var gate = new SelectionAnchorBaselineGate(expectedCell);
             ViewportSignatures? previous = null;
+            var generation = window.CaptureGeneration;
+            var lastFrameSequence = -1L;
             var attemptWatch = Stopwatch.StartNew();
+            var restarts = 0;
             var sample = 0;
             while (attemptWatch.ElapsedMilliseconds < BaselineConfirmTimeoutMilliseconds)
             {
@@ -93,16 +98,31 @@ public sealed partial class ScanController
                 }
 
                 sample++;
-                var viewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, profile);
+                var viewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, profile,
+                    staticSample: sample > 2);
+                if (generation != window.CaptureGeneration)
+                {
+                    generation = window.CaptureGeneration;
+                    previous = null;
+                    lastFrameSequence = -1;
+                    gate = new SelectionAnchorBaselineGate(expectedCell);
+                    if (++restarts > 2) break;
+                    attemptWatch.Restart();
+                }
                 lastViewport = viewport;
-                var stable = previous is { } previousViewport
+                var isFresh = FrameFreshness.IsDistinctNewFrame(viewport.IsNewFrame, viewport.FrameSequence, lastFrameSequence);
+                var stable = isFresh && previous is { } previousViewport
                     && SignatureDistance(previousViewport.Grid, viewport.Grid)
                         <= RowScrollCoordinator.StableFrameTolerance;
-                var confirmed = gate.Observe(viewport.Anchor, stable);
+                var confirmed = gate.Observe(viewport.Anchor, stable, isFresh);
                 scanLog.WriteEvent(
                     "WHEEL_ANCHOR_BASELINE_SAMPLE",
-                    $"fromTop={visibleTopLogicalRow}, attempt={attempt}, sample={sample}, elapsedMs={attemptWatch.Elapsed.TotalMilliseconds:F1}, expected={expectedCell}, {viewport.Anchor?.Describe()}, stableWithPrevious={stable}, matchingFrames={gate.MatchingFrames}, frame={window.LastCaptureDiagnostic}");
-                previous = viewport;
+                    $"fromTop={visibleTopLogicalRow}, attempt={attempt}, sample={sample}, elapsedMs={attemptWatch.Elapsed.TotalMilliseconds:F1}, expected={expectedCell}, {viewport.Anchor?.Describe()}, stableWithPrevious={stable}, isNewFrame={isFresh}, matchingFrames={gate.MatchingFrames}, frame={window.LastCaptureDiagnostic}");
+                if (isFresh)
+                {
+                    previous = viewport;
+                    lastFrameSequence = viewport.FrameSequence;
+                }
 
                 if (confirmed)
                 {
@@ -161,6 +181,7 @@ public sealed partial class ScanController
     public async Task<WheelAnchorProbeResult> ProbeWheelAnchorAsync(ScanOptions options, int runs, bool continuous, CancellationToken token,
         IReadOnlyList<int>? inspectIndices = null, bool forceResetDrag = false)
     {
+        using var inputReservation = ReserveInput();
         var profile = _profiles.ResolveRequired(options.ProfileName);
         var output = AppPaths.CreateScanDirectory();
         using var log = new ScanLog(Path.Combine(output, "scan.log"));
@@ -170,13 +191,14 @@ public sealed partial class ScanController
         {
             using var window = GameWindow.Find(options.ProcessName);
             if (options.BringToFront) window.BringToFront();
+            await window.CalibrateAsync(token);
             window.ConfigureCaptureMode(options.CaptureMode, log.Write);
             using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, 1);
             var progress = new Progress<ScanProgress>(_ => { });
             var counters = new Counters();
             var preflight = await PrepareBackpackAsync(window, profile, recognizer, "wheel-anchor-probe", progress, counters, log, token);
             var guard = new WarehouseContextGuard(window, preflight.MonitorPlan, profile.VisualProbes.WarehousePreflight, recognizer, log);
-            window.ConfigureInputGuard(guard.EnsureHealthy);
+            window.ConfigureInputGuard(guard.EnsureHealthy, guard.Invalidate);
             var grid = window.ToScreenRectangle(profile.Rectangle("listGridRect"));
             var rects = BuildVisualRowSignatureRects(grid, profile.VisibleRows);
             var settings = ResolveSelectionAnchor(options, profile, log);
@@ -202,7 +224,7 @@ public sealed partial class ScanController
                 window.MoveCursor(ListNeutralPoint(window, grid));
                 await WaitForListStableAsync(window, profile, grid, log, token);
                 using (var before = window.Capture(grid)) before.Save(Path.Combine(output, $"run-{run:000}-before.png"));
-                var result = await ScrollSafeBandOneRowWithRetryAsync(window, profile, options.ScrollAcceptMode, grid, rects,
+                var result = await ScrollVerifiedRowAsync(window, profile, options.ScrollAcceptMode, grid, rects,
                     top, maxTop, false, log, options.ScrollTickDelayOverrideMs, token, settings);
                 using (var after = window.Capture(grid)) after.Save(Path.Combine(output, $"run-{run:000}-after.png"));
                 if (result.Success && result.RowsAdvanced == 1) { oneRow++; top++; }
@@ -250,6 +272,7 @@ public sealed partial class ScanController
     }
     public async Task<string> CaptureSelectionAnchorAsync(ScanOptions options, CancellationToken token)
     {
+        using var inputReservation = ReserveInput();
         var profile = _profiles.ResolveRequired(options.ProfileName);
         var output = AppPaths.CreateScanDirectory();
         using var log = new ScanLog(Path.Combine(output, "scan.log"));
@@ -258,6 +281,7 @@ public sealed partial class ScanController
         {
             using var window = GameWindow.Find(options.ProcessName);
             if (options.BringToFront) window.BringToFront();
+            await window.CalibrateAsync(token);
             window.ConfigureCaptureMode(options.CaptureMode, log.Write);
             using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, 1);
             var progress = new Progress<ScanProgress>(_ => { });
@@ -265,7 +289,7 @@ public sealed partial class ScanController
             var preflight = await PrepareBackpackAsync(window, profile, recognizer, "selection-anchor-capture", progress, counters, log, token);
             var guard = new WarehouseContextGuard(window, preflight.MonitorPlan,
                 profile.VisualProbes.WarehousePreflight, recognizer, log);
-            window.ConfigureInputGuard(guard.EnsureHealthy);
+            window.ConfigureInputGuard(guard.EnsureHealthy, guard.Invalidate);
             await ResetListToTopAsync(window, profile, progress, counters, log, token, ResolveSelectionAnchor(options, profile, log).Verify, preflight.InventoryCount);
             var grid = window.ToScreenRectangle(profile.Rectangle("listGridRect"));
             var crop = Rectangle.Intersect(Rectangle.Inflate(grid, 16, 16), window.ClientScreenRect);

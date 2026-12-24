@@ -59,8 +59,13 @@ internal sealed class SelectionAnchorReleaseTracker
 {
     private int? previousRow;
     public int StableFrames { get; private set; }
-    public void Observe(SelectionAnchorObservation anchor, RowAdvanceEvidence evidence, bool gridStable)
+    public void Observe(SelectionAnchorObservation anchor, RowAdvanceEvidence evidence, bool gridStable, bool isNewFrame = true)
     {
+        if (!isNewFrame)
+        {
+            return;
+        }
+
         if (gridStable && anchor.Unique && evidence.Decision != RowAdvanceDecision.Ambiguous)
             StableFrames = previousRow == anchor.Row ? StableFrames + 1 : 1;
         else StableFrames = 0;

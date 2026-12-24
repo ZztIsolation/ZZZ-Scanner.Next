@@ -43,9 +43,9 @@ jobs:
             throw "OCR model SHA-256 mismatch. Expected $env:MODEL_SHA256, got $actual."
           }
 
-      - name: Run scanner and helper regression tests
+      - name: Run offline scanner and Helper checks
         shell: pwsh
-        run: dotnet run --project Tests/ZZZ-Scanner.Next.RegressionTests.csproj -c Release -p:NuGetAudit=false
+        run: ./scripts/test-rc-offline.ps1
 
       - name: Verify frozen Helper 1.4.0 release asset
         shell: pwsh

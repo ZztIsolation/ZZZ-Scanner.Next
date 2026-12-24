@@ -106,130 +106,158 @@ public sealed class WebSocketHost : IDisposable
             || path.Equals($"/ws/{_connectionToken}", StringComparison.OrdinalIgnoreCase);
     }
 
+    // A stop and a terminal decision are mutually exclusive, including while
+    // the chosen message is waiting for the socket writer.
+    internal sealed class ScanDecision
+    {
+        private const int Stopping = 1, Finished = 2;
+        private int state;
+        public bool TryStop() => Interlocked.CompareExchange(ref state, Stopping, 0) == 0;
+        public bool TryFinish() => Interlocked.CompareExchange(ref state, Finished, 0) == 0;
+        public bool StopRequested => Volatile.Read(ref state) == Stopping;
+
+        // Claim the terminal before choosing a typed error handler. A stop
+        // acknowledged first always wins, even if another exception is in flight.
+        public bool FinishAsCancellation(Exception error)
+        {
+            TryFinish();
+            return StopRequested || error is OperationCanceledException;
+        }
+    }
+
     private async Task RunSessionAsync(System.Net.WebSockets.WebSocket socket, CancellationToken hostToken)
     {
         using var socketCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
         using var sendGate = new SemaphoreSlim(1, 1);
+        ScanDecision? decision = null;
         CancellationTokenSource? scanCts = null;
         Task? scanTask = null;
 
         await SendAsync(socket, sendGate, "hello", new { service = "zzz-scanner", version = AppInfo.Version, scanner = AppInfo.DiagnosticPayload() }, socketCts.Token);
 
-        while (socket.State == WebSocketState.Open && !socketCts.IsCancellationRequested)
+        try
         {
-            var json = await ReceiveTextAsync(socket, socketCts.Token);
-            if (json is null)
+            while (socket.State == WebSocketState.Open && !socketCts.IsCancellationRequested)
             {
-                break;
-            }
-
-            HelperEnvelope? envelope;
-            try
-            {
-                envelope = JsonSerializer.Deserialize<HelperEnvelope>(json, JsonDefaults.Read);
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (envelope is null)
-            {
-                continue;
-            }
-
-            switch (envelope.Cmd)
-            {
-                case "ping":
-                    await SendAsync(socket, sendGate, "pong", new { time = DateTimeOffset.Now, scanner = AppInfo.DiagnosticPayload() }, socketCts.Token);
+                var json = await ReceiveTextAsync(socket, socketCts.Token);
+                if (json is null)
+                {
                     break;
+                }
 
-                case "scan_req":
-                    if (scanTask is { IsCompleted: false })
-                    {
-                        await SendAsync(socket, sendGate, "scan_error", new
-                        {
-                            code = "scan_busy",
-                            phase = "scan",
-                            title = "已有扫描任务",
-                            message = "已有扫描任务正在进行。",
-                            remedy = "请等待当前任务完成，或先停止当前扫描。",
-                            retryable = true,
-                            actions = Array.Empty<object>()
-                        }, socketCts.Token);
+                HelperEnvelope? envelope;
+                try
+                {
+                    envelope = JsonSerializer.Deserialize<HelperEnvelope>(json, JsonDefaults.Read);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (envelope is null)
+                {
+                    continue;
+                }
+
+                switch (envelope.Cmd)
+                {
+                    case "ping":
+                        await SendAsync(socket, sendGate, "pong", new { time = DateTimeOffset.Now, scanner = AppInfo.DiagnosticPayload() }, socketCts.Token);
                         break;
-                    }
 
-                    ScanRequestPayload payload;
-                    try
-                    {
-                        payload = envelope.Data.Deserialize<ScanRequestPayload>(JsonDefaults.Read) ?? new ScanRequestPayload();
-                    }
-                    catch (JsonException)
-                    {
-                        await SendAsync(socket, sendGate, "scan_error", new
+                    case "scan_req":
+                        if (scanTask is { IsCompleted: false })
                         {
-                            code = "scan_request_invalid",
-                            phase = "scan",
-                            title = "扫描请求无效",
-                            message = "扫描请求格式无效。",
-                            remedy = "请刷新 calculator 页面后重试。",
-                            retryable = true,
-                            actions = new[] { new { kind = "retry_scan", label = "重新扫描" } }
-                        }, socketCts.Token);
-                        break;
-                    }
+                            await SendAsync(socket, sendGate, "scan_error", new
+                            {
+                                code = "scan_busy",
+                                phase = "scan",
+                                title = "已有扫描任务",
+                                message = "已有扫描任务正在进行。",
+                                remedy = "请等待当前任务完成，或先停止当前扫描。",
+                                retryable = true,
+                                actions = Array.Empty<object>()
+                            }, socketCts.Token);
+                            break;
+                        }
 
-                    if (!await _scanGate.WaitAsync(0, socketCts.Token))
-                    {
-                        await SendAsync(socket, sendGate, "scan_error", new
+                        ScanRequestPayload payload;
+                        try
                         {
-                            code = "scan_busy",
-                            phase = "scan",
-                            title = "扫描器正被占用",
-                            message = "另一个连接正在执行扫描任务。",
-                            remedy = "请关闭其他 calculator 页面，或等待当前扫描完成。",
-                            retryable = true,
-                            actions = Array.Empty<object>()
-                        }, socketCts.Token);
+                            payload = envelope.Data.Deserialize<ScanRequestPayload>(JsonDefaults.Read) ?? new ScanRequestPayload();
+                        }
+                        catch (JsonException)
+                        {
+                            await SendAsync(socket, sendGate, "scan_error", new
+                            {
+                                code = "scan_request_invalid",
+                                phase = "scan",
+                                title = "扫描请求无效",
+                                message = "扫描请求格式无效。",
+                                remedy = "请刷新 calculator 页面后重试。",
+                                retryable = true,
+                                actions = new[] { new { kind = "retry_scan", label = "重新扫描" } }
+                            }, socketCts.Token);
+                            break;
+                        }
+
+                        if (!await _scanGate.WaitAsync(0, socketCts.Token))
+                        {
+                            await SendAsync(socket, sendGate, "scan_error", new
+                            {
+                                code = "scan_busy",
+                                phase = "scan",
+                                title = "扫描器正被占用",
+                                message = "另一个连接正在执行扫描任务。",
+                                remedy = "请关闭其他 calculator 页面，或等待当前扫描完成。",
+                                retryable = true,
+                                actions = Array.Empty<object>()
+                            }, socketCts.Token);
+                            break;
+                        }
+
+                        scanCts?.Dispose();
+                        scanCts = CancellationTokenSource.CreateLinkedTokenSource(socketCts.Token);
+                        decision = new ScanDecision();
+                        scanTask = RunScanWithGateAsync(socket, sendGate, payload, decision, scanCts.Token, socketCts.Token);
                         break;
-                    }
 
-                    scanCts?.Dispose();
-                    scanCts = CancellationTokenSource.CreateLinkedTokenSource(socketCts.Token);
-                    scanTask = RunScanWithGateAsync(socket, sendGate, payload, scanCts.Token);
-                    break;
-
-                case "scan_stop":
-                    await SendAsync(socket, sendGate, "scan_stop_ack", new
-                    {
-                        accepted = scanTask is { IsCompleted: false },
-                        time = DateTimeOffset.UtcNow,
-                        scanner = AppInfo.DiagnosticPayload()
-                    }, CancellationToken.None);
-                    scanCts?.Cancel();
-                    break;
+                    case "scan_stop":
+                        var accepted = decision?.TryStop() == true;
+                        var acknowledgement = SendAsync(socket, sendGate, "scan_stop_ack", new
+                        {
+                            accepted,
+                            time = DateTimeOffset.UtcNow,
+                            scanner = AppInfo.DiagnosticPayload()
+                        }, socketCts.Token);
+                        if (accepted) scanCts!.Cancel();
+                        await acknowledgement;
+                        break;
+                }
             }
         }
-
-        scanCts?.Cancel();
-        if (scanTask is not null)
+        finally
         {
-            try { await scanTask; } catch { }
+            socketCts.Cancel();
+            if (scanTask is not null)
+            {
+                try { await scanTask; }
+                catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException) { }
+            }
+            scanCts?.Dispose();
         }
-
-        scanCts?.Dispose();
     }
 
     private async Task RunScanWithGateAsync(
         System.Net.WebSockets.WebSocket socket,
         SemaphoreSlim sendGate,
-        ScanRequestPayload payload,
-        CancellationToken token)
+        ScanRequestPayload payload, ScanDecision decision,
+        CancellationToken token, CancellationToken socketToken)
     {
         try
         {
-            await RunScanAsync(socket, sendGate, payload, token);
+            await RunScanAsync(socket, sendGate, payload, decision, token, socketToken);
         }
         finally
         {
@@ -237,7 +265,8 @@ public sealed class WebSocketHost : IDisposable
         }
     }
 
-    private async Task RunScanAsync(System.Net.WebSockets.WebSocket socket, SemaphoreSlim sendGate, ScanRequestPayload payload, CancellationToken token)
+    private async Task RunScanAsync(System.Net.WebSockets.WebSocket socket, SemaphoreSlim sendGate, ScanRequestPayload payload,
+        ScanDecision decision, CancellationToken token, CancellationToken socketToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
         var lastProgressTicks = DateTime.UtcNow.Ticks;
@@ -263,12 +292,13 @@ public sealed class WebSocketHost : IDisposable
                         completed = Volatile.Read(ref completed),
                         failed = Volatile.Read(ref failed),
                         scanner = AppInfo.DiagnosticPayload()
-                    }, CancellationToken.None);
+                    }, socketToken);
                     if (inactiveFor < TimeSpan.FromSeconds(180))
                     {
                         continue;
                     }
 
+                    if (!decision.TryStop()) break;
                     Interlocked.Exchange(ref timeoutTriggered, 1);
                     linked.Cancel();
                     break;
@@ -277,7 +307,7 @@ public sealed class WebSocketHost : IDisposable
             catch (OperationCanceledException)
             {
             }
-        }, CancellationToken.None);
+        }, socketToken);
 
         try
         {
@@ -289,32 +319,21 @@ public sealed class WebSocketHost : IDisposable
                 Volatile.Write(ref queued, progress.Queued);
                 Volatile.Write(ref completed, progress.Completed);
                 Volatile.Write(ref failed, progress.Failed);
+                // A stop closes admission to the ordered sink, but a committed
+                // item still belongs to the stream before the cancellation terminal.
+                if (linked.IsCancellationRequested && progress.Item is null) return;
                 ForwardProgressSafely(
-                    () => SendProgressAsync(socket, sendGate, progress, linked.Token),
+                    () => SendProgressAsync(socket, sendGate, progress, socketToken),
                     linked);
             });
 
-            var result = await _controller.ScanAsync(options, progress, linked.Token);
+            var result = await _controller.ScanAsync(options, progress, linked.Token, claimTerminal: decision.TryFinish);
             linked.Token.ThrowIfCancellationRequested();
+            if (decision.StopRequested) throw new OperationCanceledException();
             var streamedResult = string.Equals(payload.ResultDelivery, "stream-items-v1", StringComparison.OrdinalIgnoreCase);
-            await SendAsync(socket, sendGate, "scan_complete", new
-            {
-                resultDelivery = streamedResult ? "stream-items-v1" : "legacy-items",
-                items = streamedResult ? null : result.Items,
-                itemCount = result.Items.Count,
-                visited = result.Visited,
-                queued = result.Queued,
-                completed = result.Completed,
-                failed = result.Failed,
-                partial = result.Partial,
-                terminationCode = string.IsNullOrWhiteSpace(result.TerminationCode) ? null : result.TerminationCode,
-                outputDirectory = result.OutputDirectory,
-                exportFile = result.ExportFile,
-                scanner = AppInfo.DiagnosticPayload(),
-                diagnostics = result.Diagnostics
-            }, linked.Token);
+            await SendAsync(socket, sendGate, "scan_complete", CompletionPayload(result, streamedResult), socketToken);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (decision.FinishAsCancellation(ex))
         {
             var noProgress = Volatile.Read(ref timeoutTriggered) == 1;
             await SendAsync(socket, sendGate, "scan_error", new
@@ -336,7 +355,7 @@ public sealed class WebSocketHost : IDisposable
                     failed = Volatile.Read(ref failed)
                 },
                 scanner = AppInfo.DiagnosticPayload()
-            }, CancellationToken.None);
+            }, socketToken);
         }
         catch (ScannerElevationRequiredException ex)
         {
@@ -350,7 +369,7 @@ public sealed class WebSocketHost : IDisposable
                 retryable = ex.Retryable,
                 actions = ScanFailureActions(ex.Code),
                 scanner = AppInfo.DiagnosticPayload()
-            }, CancellationToken.None);
+            }, socketToken);
         }
         catch (VisualPreflightException ex)
         {
@@ -365,7 +384,7 @@ public sealed class WebSocketHost : IDisposable
                 actions = new[] { new { kind = "retry_scan", label = "重新扫描" } },
                 details = ex.DiagnosticDetails,
                 scanner = AppInfo.DiagnosticPayload()
-            }, CancellationToken.None);
+            }, socketToken);
         }
         catch (Exception exception) when (exception is IScannerFailureException)
         {
@@ -381,24 +400,23 @@ public sealed class WebSocketHost : IDisposable
                 actions = ScanFailureActions(ex.Code),
                 details = ex.DiagnosticDetails,
                 scanner = AppInfo.DiagnosticPayload()
-            }, CancellationToken.None);
+            }, socketToken);
         }
         catch (Exception ex)
         {
-            var gameNotFound = ex.Message.Contains("未找到游戏窗口进程", StringComparison.Ordinal);
             await SendAsync(socket, sendGate, "scan_error", new
             {
-                code = gameNotFound ? "game_not_found" : "scan_failed",
+                code = "scan_failed",
                 phase = "scan",
-                title = gameNotFound ? "未找到绝区零窗口" : "扫描失败",
+                title = "扫描失败",
                 message = ex.Message,
-                remedy = gameNotFound ? "请启动游戏并进入驱动盘背包后重试。" : "请重试；如果问题持续，请打开 Helper 日志。",
+                remedy = "请重试。如果问题持续，请打开 Helper 日志。",
                 retryable = true,
                 actions = new[] { new { kind = "retry_scan", label = "重新扫描" } },
                 details = ScanDiagnosticDetails.FromException(ex),
                 error = ex.ToString(),
                 scanner = AppInfo.DiagnosticPayload()
-            }, CancellationToken.None);
+            }, socketToken);
         }
         finally
         {
@@ -617,6 +635,32 @@ public sealed class WebSocketHost : IDisposable
             : ProfileRoutingMode.Strict;
     }
 
+    internal static object CompletionPayload(ScanSessionResult result, bool streamedResult)
+    {
+        var complete = result.InventoryComplete;
+        return new
+        {
+            resultDelivery = streamedResult ? "stream-items-v1" : "legacy-items",
+            items = streamedResult ? null : result.Items,
+            itemCount = result.Items.Count,
+            visited = result.Visited,
+            queued = result.Queued,
+            completed = result.Completed,
+            failed = result.Failed,
+            partial = !complete,
+            inventoryComplete = complete,
+            eligibleForRemoveMissing = complete && result.Items.Count > 0,
+            taskComplete = result.Outcome.TaskComplete,
+            traversalComplete = result.Outcome.TraversalComplete,
+            status = result.Outcome.Status,
+            terminationCode = string.IsNullOrWhiteSpace(result.TerminationCode) ? null : result.TerminationCode,
+            outputDirectory = result.OutputDirectory,
+            exportFile = result.ExportFile,
+            scanner = AppInfo.DiagnosticPayload(),
+            diagnostics = result.Diagnostics
+        };
+    }
+
     private static async Task SendProgressAsync(System.Net.WebSockets.WebSocket socket, SemaphoreSlim sendGate, ScanProgress progress, CancellationToken token)
     {
         await SendAsync(socket, sendGate, "scan_progress", new
@@ -713,7 +757,19 @@ public sealed class WebSocketHost : IDisposable
         {
             if (socket.State == WebSocketState.Open)
             {
-                await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
+                // A disconnected or stalled peer must not hold the writer and
+                // the ordered OCR consumer forever after a stop request.
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                try
+                {
+                    await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, deadline.Token);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    socket.Abort();
+                    throw new WebSocketException("向计算器发送结果超时。");
+                }
             }
         }
         finally

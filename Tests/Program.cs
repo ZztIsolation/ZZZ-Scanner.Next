@@ -17,8 +17,37 @@ namespace ZZZScannerNext.RegressionTests;
 
 internal static partial class Program
 {
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0 && args[0].StartsWith("--probe-rc-", StringComparison.Ordinal))
+        {
+            if (args.Length != 1) return 2;
+            try
+            {
+                switch (args[0])
+                {
+                    case "--probe-rc-nav": ProbeNavigation(); break;
+                    case "--probe-rc-cap": ProbeCapture(); break;
+                    case "--probe-rc-end": ProbeEnd(); break;
+                    case "--probe-rc-ocr": ProbeOcr(); break;
+                    case "--probe-rc-resources": await ProbeResources(); break;
+                    default: return 2;
+                }
+                return Environment.ExitCode;
+            }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 2; }
+        }
+        if (args.Length > 0 && args[0] == "--check-delayed-panels" && args.Length != 2)
+        {
+            Console.Error.WriteLine("Usage: --check-delayed-panels <fixture-directory>");
+            return 2;
+        }
+        if (args is ["--check-delayed-panels", var root])
+        {
+            try { await PanelReplay.Run(root, true); return 0; }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+
         var tests = new List<(string Name, Func<Task> Run)>
         {
             ("selection anchor synthetic geometry", TestSelectionAnchorSyntheticAsync),
@@ -109,9 +138,22 @@ internal static partial class Program
             ("partial full-scan benchmark terminal", TestPartialFullScanBenchmarkTerminalAsync),
             ("luminance normalization", TestLuminanceNormalizationAsync),
             ("structured panel timeout diagnostics", TestPanelTimeoutDiagnosticsAsync),
-            ("assembly-backed app version", TestAssemblyBackedAppVersionAsync)
+            ("assembly-backed app version", TestAssemblyBackedAppVersionAsync),
+            ("dxgi timeout cache and frame freshness", TestDxgiTimeoutCacheAndFrameFreshnessAsync),
+            ("panel final frame identical roundtrip gate", TestPanelFinalFrameIdenticalRoundTripGateAsync)
         };
 
+        tests.AddRange(Rc1Tests());
+        tests.AddRange(Rc11Tests());
+        tests.AddRange(Rc2Tests());
+        tests.AddRange(Rc21Tests());
+        tests.AddRange(Rc22Tests());
+        tests.AddRange(Rc3Tests());
+        tests.AddRange(Rc31Tests());
+        tests.AddRange(Rc32ATests());
+        tests.AddRange(Rc32CTests());
+        tests.AddRange(Rc32DTests());
+        tests.AddRange(Rc32ETests());
         var currentPackage = Environment.GetEnvironmentVariable("ZZZ_SCANNER_TEST_PACKAGE");
         var currentRuntime = Environment.GetEnvironmentVariable("ZZZ_SCANNER_TEST_RUNTIME");
         if (!string.IsNullOrWhiteSpace(currentPackage) && !string.IsNullOrWhiteSpace(currentRuntime))
@@ -694,7 +736,7 @@ internal static partial class Program
 
     private static Task TestFastModeDefaultsAsync()
     {
-        AssertEqual(ScrollAcceptMode.EarlyOneRow, ScanModeDefaults.ScrollAccept(true));
+        AssertEqual(ScrollAcceptMode.Safe, ScanModeDefaults.ScrollAccept(true));
         AssertEqual(PanelAcceptMode.Safe, ScanModeDefaults.PanelAccept(true));
         AssertEqual(OverlapConflictMode.Recover, ScanModeDefaults.OverlapConflict(true));
         AssertEqual(ScrollAcceptMode.Safe, ScanModeDefaults.ScrollAccept(false));
@@ -705,6 +747,7 @@ internal static partial class Program
         {
             FastMode = true,
             PanelStabilityMode = PanelStabilityMode.Panel,
+            ScrollAcceptMode = ScrollAcceptMode.EarlyOneRow,
             PanelAcceptMode = PanelAcceptMode.AdaptiveEarlyFullRoi,
             PostScrollPanelAcceptMode = PostScrollPanelAcceptMode.AdaptiveAfterScroll,
             PanelMinAcceptFloorMs = 60,
@@ -713,6 +756,7 @@ internal static partial class Program
         };
         ScanModeDefaults.ApplyFastSafety(legacyBrowserOptions);
         AssertEqual(PanelStabilityMode.TextCore, legacyBrowserOptions.PanelStabilityMode);
+        AssertEqual(ScrollAcceptMode.Safe, legacyBrowserOptions.ScrollAcceptMode);
         AssertEqual(PanelAcceptMode.Safe, legacyBrowserOptions.PanelAcceptMode);
         AssertEqual(PostScrollPanelAcceptMode.Safe, legacyBrowserOptions.PostScrollPanelAcceptMode);
         AssertEqual(120, legacyBrowserOptions.PanelMinAcceptFloorMs);
@@ -726,6 +770,8 @@ internal static partial class Program
             AssertEqual("WheelVerified", profile.RowAdvanceMode);
             AssertEqual("verify", profile.SelectionAnchorMode);
             AssertTrue(profile.VisualProbes.SelectionAnchor.Validate());
+            AssertEqual(24, profile.VisualProbes.SelectionAnchor.ReleaseMaxSamples);
+            AssertEqual(5, profile.VisualProbes.WarehousePreflight.CountMaximumAttempts);
             AssertEqual(ScrollTopResetCoordinator.MaximumWheelTicks, profile.ResetToTopWheelTicks);
             AssertEqual(50, profile.ResetToTopWheelDelayMs);
             AssertEqual(26, profile.ColorTolerance);
@@ -768,7 +814,7 @@ internal static partial class Program
             new(1, "呼啸沙龙[1]"),
             new(1, "等级12/15"),
             new(1, "生命值"),
-            new(1, "2200")
+            new(1, "1870")
         };
         var substats = new[]
         {
@@ -2098,6 +2144,17 @@ internal static partial class Program
 
     private static Task TestScannerFailureContractAsync()
     {
+        try
+        {
+            using var missing = GameWindow.Find($"AbsentScannerTest{Guid.NewGuid():N}");
+            throw new Exception("Expected a missing game window.");
+        }
+        catch (ScannerFailureException ex)
+        {
+            AssertEqual("game_not_found", ex.Code);
+            AssertTrue(ex.Retryable);
+        }
+
         var failure = new ScannerFailureException(
             "inventory_count_ocr_failed",
             "仓库数量识别失败",
@@ -2297,9 +2354,23 @@ internal static partial class Program
         AssertTrue(!digitsOnly.HeaderDetected, "A valid-looking count must not identify the warehouse page by itself.");
         AssertTrue(digitsOnly.InventoryCountDetected);
 
-        var invalidCount = WarehousePreflightEvaluator.EvaluateHeader("驱动仓库[3001/3000]", 0.95f, policy);
-        AssertTrue(invalidCount.HeaderDetected);
-        AssertTrue(!invalidCount.InventoryCountDetected);
+        var overflowCount = WarehousePreflightEvaluator.EvaluateHeader("驱动仓库[3001/3000]", 0.95f, policy);
+        AssertTrue(overflowCount.HeaderDetected);
+        AssertTrue(overflowCount.InventoryCountDetected, "Genuine warehouse overflow slightly above capacity must be accepted.");
+        AssertEqual(3001, overflowCount.InventoryCount!.Value);
+        AssertEqual(3000, overflowCount.InventoryCapacity!.Value);
+
+        var pipeSeparator = WarehousePreflightEvaluator.EvaluateHeader("驱动仓库[537|3000]", 0.95f, policy);
+        AssertTrue(pipeSeparator.HeaderDetected && pipeSeparator.InventoryCountDetected);
+        AssertEqual(537, pipeSeparator.InventoryCount!.Value);
+
+        var truncatedCapacity = WarehousePreflightEvaluator.EvaluateHeader("驱动仓库[537/300]", 0.95f, policy);
+        AssertTrue(truncatedCapacity.HeaderDetected);
+        AssertTrue(!truncatedCapacity.InventoryCountDetected, "Truncated capacity must remain rejected.");
+
+        var excessiveOverflow = WarehousePreflightEvaluator.EvaluateHeader("驱动仓库[3600/3000]", 0.95f, policy);
+        AssertTrue(excessiveOverflow.HeaderDetected);
+        AssertTrue(!excessiveOverflow.InventoryCountDetected, "Implausibly high overflow beyond policy bound must remain rejected.");
 
         var lowConfidence = WarehousePreflightEvaluator.EvaluateHeader("驱动仓库[614/3000]", 0.40f, policy);
         AssertTrue(!lowConfidence.HeaderDetected);
@@ -2598,35 +2669,16 @@ internal static partial class Program
         AssertTrue(!ordinary.Changed, "An early highlight transition must not become target evidence.");
         AssertTrue(!ordinary.Observe(changedFromBaseline: true, stableWithPreviousFrame: false, elapsedMilliseconds: 30));
         AssertTrue(ordinary.Observe(changedFromBaseline: true, stableWithPreviousFrame: true, elapsedMilliseconds: 45));
-        AssertTrue(!ordinary.CanPromote(
-            allowSelectionEvidence: true,
-            postScrollFirstCell: false,
-            selectionRoundTripReady: false,
-            out var ordinaryBlocked));
-        AssertEqual("identical_neighbor_roundtrip_required", ordinaryBlocked);
-
-        AssertTrue(!ordinary.CanPromote(
-            allowSelectionEvidence: true,
-            postScrollFirstCell: true,
-            selectionRoundTripReady: false,
-            out var postScrollBlocked));
-        AssertEqual("post_scroll_first_cell", postScrollBlocked);
-        AssertTrue(ordinary.CanPromote(
-            allowSelectionEvidence: true,
-            postScrollFirstCell: true,
-            selectionRoundTripReady: true,
-            out _));
+        AssertTrue(ordinary.Stable);
 
         var hoverOnly = new PanelTargetEvidenceGate();
         AssertTrue(!hoverOnly.Observe(changedFromBaseline: false, stableWithPreviousFrame: true, elapsedMilliseconds: 100));
-        AssertTrue(!hoverOnly.CanPromote(true, false, false, out var hoverBlocked));
-        AssertEqual("no_selection_change", hoverBlocked);
+        AssertTrue(!hoverOnly.Stable);
 
         var unstable = new PanelTargetEvidenceGate();
         AssertTrue(!unstable.Observe(true, false, 30));
         AssertTrue(!unstable.Observe(true, false, 45));
-        AssertTrue(!unstable.CanPromote(true, false, false, out var unstableBlocked));
-        AssertEqual("selection_change_not_stable", unstableBlocked);
+        AssertTrue(!unstable.Stable);
         return Task.CompletedTask;
     }
 
@@ -2739,6 +2791,102 @@ internal static partial class Program
         return Task.CompletedTask;
     }
 
+    private static async Task TestDxgiTimeoutCacheAndFrameFreshnessAsync()
+    {
+        var state = new DxgiTimeoutCacheState(stallTimeoutMs: 1000);
+        AssertTrue(!state.HasCachedFrame);
+        AssertEqual(1L, state.RecordNewFrame());
+        AssertTrue(state.HasCachedFrame);
+        AssertTrue(state.TryUseCachedFrameOnTimeout(100, 180, out var stalled1));
+        AssertEqual(80.0, stalled1);
+        AssertEqual(1L, state.CachedFrameCount);
+        AssertEqual(0L, state.StallCount);
+        AssertTrue(!state.TryUseCachedFrameOnTimeout(1080, 1160, out var stalled2));
+        AssertTrue(stalled2 >= 1000.0);
+        AssertEqual(1L, state.StallCount);
+        AssertEqual(2L, state.RecordNewFrame());
+        AssertTrue(state.TryUseCachedFrameOnTimeout(1200, 1280, out _), "New frame must reset consecutive timeout timer.");
+
+        AssertTrue(!FrameFreshness.IsDistinctNewFrame(false, 5, 4));
+        AssertTrue(!FrameFreshness.IsDistinctNewFrame(true, 5, 5));
+        AssertTrue(FrameFreshness.IsDistinctNewFrame(true, 6, 5));
+        AssertTrue(FrameFreshness.IsDistinctNewFrame(true, 0, 0), "Non-sequenced GDI frames remain distinct.");
+
+        var baselineGate = new SelectionAnchorBaselineGate(new SelectionGridCell(3, 9), requiredFrames: 2);
+        var anchorAtTarget = new SelectionAnchorObservation(SelectionAnchorVerdict.Unique, 3, 9, 100, 0, Array.Empty<SelectionAnchorCellScore>(), 0.1);
+        AssertTrue(!baselineGate.Observe(anchorAtTarget, stableWithPrevious: false, isNewFrame: true));
+        AssertTrue(!baselineGate.Observe(anchorAtTarget, stableWithPrevious: true, isNewFrame: false), "Cached frame must not confirm baseline.");
+        AssertEqual(1, baselineGate.MatchingFrames);
+        AssertTrue(baselineGate.Observe(anchorAtTarget, stableWithPrevious: true, isNewFrame: true));
+
+        var releaseTracker = new SelectionAnchorReleaseTracker();
+        var oneRowEvidence = new RowAdvanceEvidence(RowAdvanceDecision.OneRow, 1, 5, 15, 10, true, 15, 5, 20, 15, "anchor_1_row_confirmed");
+        var movedAnchor = new SelectionAnchorObservation(SelectionAnchorVerdict.Unique, 2, 9, 100, 0, Array.Empty<SelectionAnchorCellScore>(), 0.1);
+        releaseTracker.Observe(movedAnchor, oneRowEvidence, gridStable: true, isNewFrame: true);
+        AssertEqual(1, releaseTracker.StableFrames);
+        releaseTracker.Observe(movedAnchor, oneRowEvidence, gridStable: true, isNewFrame: false);
+        AssertEqual(1, releaseTracker.StableFrames);
+        releaseTracker.Observe(movedAnchor, oneRowEvidence, gridStable: true, isNewFrame: true);
+        AssertEqual(2, releaseTracker.StableFrames);
+
+        // A cached frame with frameDistance=0 during EarlyOneRow settle must NOT prematurely accept.
+        var settleStep = 0;
+        var coordinatorResult = await RowScrollCoordinator.RunAsync(
+            maximumTicks: 1,
+            ScrollAcceptMode.EarlyOneRow,
+            settlePollMilliseconds: 10,
+            (_, _) => Task.CompletedTask,
+            (_, _, phase, _) =>
+            {
+                if (phase == RowScrollPhase.FastProbe)
+                {
+                    return Task.FromResult(new RowScrollObservation(oneRowEvidence, FrameDistance: 40, IsNewFrame: true));
+                }
+
+                settleStep++;
+                return settleStep switch
+                {
+                    1 => Task.FromResult(new RowScrollObservation(oneRowEvidence, FrameDistance: 0, IsNewFrame: false)),
+                    2 => Task.FromResult(new RowScrollObservation(oneRowEvidence, FrameDistance: 28, IsNewFrame: true)),
+                    _ => Task.FromResult(new RowScrollObservation(oneRowEvidence, FrameDistance: 2, IsNewFrame: true))
+                };
+            },
+            trace: null,
+            CancellationToken.None);
+        AssertTrue(coordinatorResult.Accepted);
+        AssertEqual(3, settleStep);
+    }
+
+    private static Task TestPanelFinalFrameIdenticalRoundTripGateAsync()
+    {
+        AssertTrue(
+            PanelCaptureGate.RequiresNeighborRoundTripForFinalFrame(
+                hasPreviousPanelSignatures: true,
+                selectionRoundTripReady: false,
+                selectionAttestedPanel: false,
+                finalDistanceFromBaseline: 2,
+                changeTolerance: 8),
+            "Transient animation latch whose final stabilized frame matches previous disc must require neighbor round-trip.");
+        AssertTrue(
+            !PanelCaptureGate.RequiresNeighborRoundTripForFinalFrame(
+                hasPreviousPanelSignatures: true,
+                selectionRoundTripReady: false,
+                selectionAttestedPanel: false,
+                finalDistanceFromBaseline: 24,
+                changeTolerance: 8),
+            "Distinct final frame must not trigger extra round-trip.");
+        AssertTrue(
+            !PanelCaptureGate.RequiresNeighborRoundTripForFinalFrame(
+                hasPreviousPanelSignatures: true,
+                selectionRoundTripReady: true,
+                selectionAttestedPanel: false,
+                finalDistanceFromBaseline: 2,
+                changeTolerance: 8),
+            "Completed neighbor round-trip must be accepted even if final frame matches previous disc.");
+
+        return Task.CompletedTask;
+    }
+
     private static Task TestFirstPairWitnessPlanningAsync()
     {
         AssertEqual(1200, FirstPairBootstrapTiming.ResolveMaximumWaitMilliseconds(1800));
@@ -2789,7 +2937,7 @@ internal static partial class Program
         {
             File.WriteAllLines(Path.Combine(scanDirectory, "scan.log"),
             [
-                "[2026-07-22T00:00:00.0000000Z] Start scan. OcrWorkers=1, OcrBatchSize=1, OcrQueueCapacity=4, OcrIntraOpThreads=1, MaxItems=0",
+                "[2026-07-22T00:00:00.0000000Z] Start scan. OcrWorkers=1, OcrBatchSize=1, OcrQueueCapacity=4, OcrIntraOpThreads=1, MaxItems=0, StopAtNonLevel15=True",
                 "[2026-07-22T00:00:00.0100000Z] Traversal: overlap-signature-page. totalRows=20",
                 "[2026-07-22T00:00:00.0200000Z] EVENT #1 ROW_SCROLL_NO_MOVE_CONFIRMED: tick=1/6, decision=NoMove, action=next_tick",
                 "[2026-07-22T00:00:00.0300000Z] EVENT #2 OVERLAP_SCROLL_ACCEPTED: rowsAdvanced=1, decision=OneRow",
@@ -2799,7 +2947,7 @@ internal static partial class Program
             File.WriteAllText(
                 Path.Combine(scanDirectory, "export.partial.json"),
                 "[{\"序号\":1,\"名称\":\"啄木鸟电音\",\"槽位\":1,\"品质\":\"S\",\"等级\":15,\"最大等级\":15,\"主属性\":{\"生命值\":2200},\"副属性\":[]}]");
-            File.WriteAllText(Path.Combine(scanDirectory, "0010.non15.txt"), "level=12");
+            File.WriteAllText(Path.Combine(scanDirectory, "0002.non15.txt"), "level=12");
             File.WriteAllText(
                 Path.Combine(scanDirectory, "scan-once-result.json"),
                 "{\"Visited\":1,\"Queued\":1,\"Completed\":0,\"Failed\":0}");
@@ -2821,10 +2969,10 @@ internal static partial class Program
             AssertTrue(output.Contains("current.partial=True", StringComparison.Ordinal));
             AssertTrue(output.Contains("current.termination_code=non_level_15_stop", StringComparison.Ordinal));
             AssertTrue(output.Contains("current.export_file=export.partial.json", StringComparison.Ordinal));
-            AssertTrue(output.Contains("current.effective_full_scan_complete=true", StringComparison.Ordinal));
+            AssertTrue(output.Contains("current.effective_full_scan_complete=false", StringComparison.Ordinal));
             AssertTrue(output.Contains("current.row_scroll_no_move_count=1", StringComparison.Ordinal));
             AssertTrue(output.Contains("current.row_scroll_false_advance_count=0", StringComparison.Ordinal));
-            AssertTrue(output.Contains("acceptance.full_scan_complete=pass", StringComparison.Ordinal));
+            AssertTrue(output.Contains("acceptance.full_scan_complete=skip", StringComparison.Ordinal));
             AssertTrue(output.Contains("acceptance.overlap_no_missing_rows=skip", StringComparison.Ordinal));
             AssertTrue(output.Contains("acceptance.no_false_scroll_advance=pass", StringComparison.Ordinal));
 

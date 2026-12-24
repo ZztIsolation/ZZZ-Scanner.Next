@@ -45,9 +45,22 @@ public static class DriveDiscSlotSafety
 
         if (item.Slot is 1 or 2 or 3)
         {
-            ValidateFixedSlotValue(item, rules, mainStat, mainValue, issues);
+            ValidateFixedSlotValue(item, mainStat, mainValue, issues);
+        }
+        else if (item.Slot is >= 4 and <= 6 && mainStat is "生命值" or "攻击力" or "防御力"
+            && !IsPercentValue(mainValue))
+        {
+            issues.Add(new DriveDiscSlotSafetyIssue(SlotMainStatViolation, $"{item.Slot}号位的{mainStat}应为百分比。"));
         }
 
+        var key = IsPercentValue(mainValue) ? mainStat + "%" : mainStat;
+        if (rules.MainStatValues.TryGetValue(item.Rarity, out var values) && values.TryGetValue(key, out var range)
+            && (item.Level < 0 || item.Level >= range.All.Length ||
+                range.All[item.Level] != ValueText(mainValue).Replace(',', '.')))
+        {
+            issues.Add(new DriveDiscSlotSafetyIssue(item.Slot <= 3 ? SlotFixedValueViolation : SlotMainStatViolation,
+                $"{item.Slot}号位的{mainStat}与当前等级不符。"));
+        }
         return issues;
     }
 
@@ -58,7 +71,6 @@ public static class DriveDiscSlotSafety
 
     private static void ValidateFixedSlotValue(
         DriveDiscExport item,
-        StatRules rules,
         string mainStat,
         object? mainValue,
         ICollection<DriveDiscSlotSafetyIssue> issues)
@@ -80,15 +92,6 @@ public static class DriveDiscSlotSafety
         {
             issues.Add(new DriveDiscSlotSafetyIssue(SlotFixedValueViolation, $"{item.Slot}号位固定主属性不应为百分比值：{ValueText(mainValue)}。"));
             return;
-        }
-
-        if (item.Level == item.MaxLevel
-            && rules.MainStatValues.TryGetValue(item.Rarity, out var rarityValues)
-            && rarityValues.TryGetValue(expectedStat, out var range)
-            && TryReadNumber(mainValue, out var value)
-            && Math.Abs(value - range.Stop) > 0.01)
-        {
-            issues.Add(new DriveDiscSlotSafetyIssue(SlotFixedValueViolation, $"{item.Slot}号位满级 {expectedStat} 应为 {range.Stop.ToString(CultureInfo.InvariantCulture)}，实际为 {ValueText(mainValue)}。"));
         }
     }
 
@@ -130,18 +133,6 @@ public static class DriveDiscSlotSafety
     private static bool IsPercentValue(object? value)
     {
         return ValueText(value).Contains('%', StringComparison.Ordinal);
-    }
-
-    private static bool TryReadNumber(object? value, out double parsed)
-    {
-        parsed = 0;
-        return value switch
-        {
-            JsonElement { ValueKind: JsonValueKind.Number } element => element.TryGetDouble(out parsed),
-            JsonElement { ValueKind: JsonValueKind.String } element => double.TryParse(element.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed),
-            IConvertible convertible => double.TryParse(convertible.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed),
-            _ => false
-        };
     }
 
     private static string ValueText(object? value)

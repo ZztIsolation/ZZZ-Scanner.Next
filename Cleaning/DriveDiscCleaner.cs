@@ -6,83 +6,59 @@ namespace ZZZScannerNext.Cleaning;
 public sealed class DriveDiscCleaner
 {
     private readonly WikiData _wikiData;
-    private readonly List<string> _levelCandidates = new();
-
-    public DriveDiscCleaner(WikiData wikiData)
-    {
-        _wikiData = wikiData;
-        for (var max = 9; max <= 15; max += 3)
-        {
-            for (var level = 0; level <= max; level++)
-            {
-                _levelCandidates.Add($"{level:D2}/{max:D2}");
-            }
-        }
-    }
+    public DriveDiscCleaner(WikiData wikiData) => _wikiData = wikiData;
 
     public DriveDiscExport Clean(int index, string rarity, IReadOnlyList<OcrResult> result)
     {
-        if (result.Count < 4)
+        if (result.Count is < 4 or > 12 || result.Count % 2 != 0)
         {
-            throw new InvalidDataException($"OCR结果不足：{result.Count}/4。");
+            throw new InvalidDataException($"识别字段数量异常：{result.Count}。");
         }
 
+        // Only visible rows are submitted to OCR. Empty fields in these
+        // rows are failed reads, not evidence that the stat is absent.
+        if (DriveDiscLevel.Parse(result[1].Text) is not { } level || !level.Matches(rarity))
+            throw new InvalidDataException($"等级与品质无法核对：{result[1].Text} ({rarity})。");
+        if (string.IsNullOrWhiteSpace(result[2].Text) || string.IsNullOrWhiteSpace(result[3].Text))
+            throw new InvalidDataException("主属性识别结果不完整。");
+
+        var (name, slot) = CleanName(result[0].Text);
         var export = new DriveDiscExport
         {
-            Index = index,
-            Rarity = rarity,
+            Index = index, Rarity = rarity, Name = name, Slot = slot,
+            Level = level.Current, MaxLevel = level.Maximum,
             RawOcr = string.Join(" | ", result.Select(r => r.Text))
         };
-
-        for (var i = 0; i < result.Count; i++)
+        var main = CleanMainStat(result[2].Text, slot);
+        export.MainStat[main] = CleanStatValue(result[3].Text, main, rarity, slot, level.Current);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 4; i < result.Count; i += 2)
         {
-            var text = result[i].Text;
-            switch (i)
+            var label = result[i].Text;
+            var value = result[i + 1].Text;
+            if (IsSetEffectText(label))
             {
-                case 0:
-                    (export.Name, export.Slot) = CleanName(text);
-                    break;
-                case 1:
-                    (export.Level, export.MaxLevel) = CleanLevel(text);
-                    break;
-                case 2 when i + 1 < result.Count:
+                if (value.Any(char.IsDigit))
+                    throw new InvalidDataException("套装效果标题旁有数值，无法排除副属性。");
+                // A heading cannot silently hide later readable stat rows.
+                for (int next = i + 2; next < result.Count; next += 2)
                 {
-                    if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(result[i + 1].Text))
-                    {
-                        throw new InvalidDataException($"主属性OCR结果为空：{export.RawOcr}");
-                    }
-
-                    var key = CleanMainStat(text, export.Slot);
-                    var value = CleanStatValue(result[i + 1].Text, key, rarity, true, export.Slot);
-                    export.MainStat[key] = value;
-                    i++;
-                    break;
+                    var later = CleanSubStat(result[next].Text);
+                    if (_wikiData.StatRules.SubStats.Contains(later)
+                        && result[next + 1].Text.Any(char.IsDigit))
+                        throw new InvalidDataException("套装效果下方仍有可见副属性，需重新识别。");
                 }
-                case 4:
-                case 6:
-                case 8:
-                case 10:
-                    if (i + 1 >= result.Count)
-                    {
-                        break;
-                    }
-
-                    if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(result[i + 1].Text))
-                    {
-                        break;
-                    }
-
-                    if (IsSetEffectText(text) || IsSetEffectText(result[i + 1].Text))
-                    {
-                        return ValidateSlotSafety(export);
-                    }
-
-                    var subKey = CleanSubStat(text);
-                    var subValue = CleanStatValue(result[i + 1].Text, subKey, rarity, false, export.Slot);
-                    export.SubStats.Add(new Dictionary<string, object> { [subKey] = subValue });
-                    i++;
-                    break;
+                break;
             }
+            if (string.IsNullOrWhiteSpace(label) || string.IsNullOrWhiteSpace(value) || IsSetEffectText(value))
+                throw new InvalidDataException($"第 {(i - 2) / 2} 条可见副属性未完整识别。");
+
+            var stat = CleanSubStat(label);
+            var statValue = CleanStatValue(value, stat, rarity);
+            // Flat and percentage stats of the same name can coexist.
+            if (!seen.Add(statValue is string ? stat + "%" : stat))
+                throw new InvalidDataException($"副属性重复：{stat}。");
+            export.SubStats.Add(new Dictionary<string, object> { [stat] = statValue });
         }
 
         return ValidateSlotSafety(export);
@@ -99,54 +75,47 @@ public sealed class DriveDiscCleaner
         return export;
     }
 
+    private static char? TrailingSlot(string name) =>
+        name is [.., '[' or '【', >= '1' and <= '6', ']' or '】' or '〕' or '」'] ? name[^2] : null;
+
     private (string Name, int Slot) CleanName(string name)
     {
-        var slot = name.FirstOrDefault(c => char.IsDigit(c) && "123456".Contains(c));
+        name = name.Normalize(System.Text.NormalizationForm.FormKC).Trim();
+        // A complete trailing slot tag outranks digits picked up inside the name.
+        var digits = TrailingSlot(name)?.ToString() ?? string.Concat(name.Where(char.IsDigit));
+        if (digits.Length > 1) throw new InvalidDataException("驱动盘槽号包含多个数字。");
+        var slot = digits.FirstOrDefault(c => c is >= '1' and <= '6');
         var simplified = StringMatcher.SimplifyChinese(name, keepChineseAndDigits: true);
         var textOnly = string.Concat(simplified.Where(c => !char.IsDigit(c)));
         var match = StringMatcher.BestMatch(_wikiData.NameCandidates(), textOnly);
+        if (!PlausibleName(match.Text)) throw new InvalidDataException("未识别套装名称。");
         return (match.Text, slot == default ? 0 : slot - '0');
     }
 
-    private (int Level, int MaxLevel) CleanLevel(string level)
+    internal static bool PlausibleName(string? name) => !string.IsNullOrWhiteSpace(name)
+        && (name.Length < 4 || name.Any(c => c != name[0]));
+
+    // A stop item does not need readable substats or a readable name. Only
+    // veto the stop for a known main stat with a legible, contradictory value.
+    internal static bool ConflictsWithLevel(IReadOnlyList<OcrResult> text, string rarity,
+        DriveDiscLevel level, StatRules rules)
     {
-        var raw = level;
-        level = StringMatcher.NumericToken(level);
-        if (TryParseLevel(level, out var parsed))
+        if (text.Count < 4 || !rules.MainStatValues.TryGetValue(rarity, out var values)) return false;
+        var main = NormalizeStatName(text[2].Text, rules.MainStatAliases);
+        if (NormalizedValue(text[3].Text) is not { Length: > 0 } shown) return false;
+        var key = shown.EndsWith('%') ? main + "%" : main;
+        var name = text[0].Text.Normalize(System.Text.NormalizationForm.FormKC).TrimEnd();
+        if (!shown.EndsWith('%') && TrailingSlot(name) is char slot && slot >= '4'
+            && rules.SlotMainStats.TryGetValue(slot.ToString(), out var allowed) && allowed.Contains(main)
+            && values.TryGetValue(main + "%", out var variable) && variable.All.Contains(shown + "%"))
         {
-            return parsed;
+            key = main + "%";
+            shown += "%";
         }
-
-        if (level.Length == 6 && level[3] == '/' && TryParseLevel(level[1..], out parsed))
-        {
-            return parsed;
-        }
-
-        level = StringMatcher.BestMatch(_levelCandidates, level, 0.3f).Text;
-        if (TryParseLevel(level, out parsed))
-        {
-            return parsed;
-        }
-
-        throw new InvalidDataException($"等级识别失败：{raw}");
-    }
-
-    private static bool TryParseLevel(string level, out (int Level, int MaxLevel) result)
-    {
-        result = default;
-        if (level.Length != 5 || level[2] != '/')
-        {
+        if (!values.TryGetValue(key, out var range) || level.Current >= range.All.Length) return false;
+        if (int.TryParse(shown, out var number) && number == Math.Floor(range.Start + level.Current * range.Step))
             return false;
-        }
-
-        var parts = level.Split('/', 2);
-        if (parts.Length != 2 || !int.TryParse(parts[0], out var current) || !int.TryParse(parts[1], out var max))
-        {
-            return false;
-        }
-
-        result = (current, max);
-        return true;
+        return range.All.Contains(shown) && range.All[level.Current] != shown;
     }
 
     private string CleanMainStat(string stat, int slot)
@@ -156,53 +125,62 @@ public sealed class DriveDiscCleaner
             ? slotStats
             : _wikiData.StatRules.SlotMainStats.Values.SelectMany(x => x).Distinct().ToList();
 
-        var match = StringMatcher.BestMatch(candidates, stat);
+        if (stat is "伤害加成" or "属性伤害加成")
+            throw new InvalidDataException("未能识别伤害加成类型。");
+        var match = StringMatcher.BestMatch(candidates, stat, requireUnique: true);
         return match.Text;
     }
 
     private string CleanSubStat(string stat)
     {
         stat = NormalizeStatName(stat, _wikiData.StatRules.SubStatAliases);
-        return StringMatcher.BestMatch(_wikiData.StatRules.SubStats, stat).Text;
+        return StringMatcher.BestMatch(_wikiData.StatRules.SubStats, stat, requireUnique: true).Text;
     }
 
-    private object CleanStatValue(string value, string stat, string rarity, bool mainStat, int slot)
+    private object CleanStatValue(string value, string stat, string rarity, int? slot = null, int level = 0)
     {
-        var source = mainStat
+        var source = slot.HasValue
             ? _wikiData.StatRules.MainStatValues[rarity]
             : _wikiData.StatRules.SubStatValues[rarity];
 
-        var token = StringMatcher.NumericToken(value);
-        var keys = CandidateValueKeys(source, stat, token, mainStat, slot);
-        var bestKey = "";
-        var bestText = token;
-        var bestScore = float.MinValue;
-        StatValueRange? bestRange = null;
+        if (NormalizedValue(value) is not { Length: > 0 } token)
+            throw new InvalidDataException($"没有读到{stat}的有效数值。");
 
-        foreach (var key in keys)
+        // An OCR miss can remove a percent sign. Never repair it by changing digits
+        // or by treating an explicitly percent-valued field as a flat stat.
+        bool explicitPercent = token.EndsWith('%');
+        if (!explicitPercent && source.TryGetValue(stat, out var flat))
         {
-            if (!source.TryGetValue(key, out var range))
-            {
-                continue;
-            }
-
-            var comparable = range.IsPercent && !token.Contains('%') ? $"{token}%" : token;
-            var match = StringMatcher.BestMatch(range.All, comparable, 0.2f);
-            if (match.Score > bestScore)
-            {
-                bestScore = match.Score;
-                bestText = match.Text;
-                bestRange = range;
-                bestKey = key;
-            }
+            if (flat.All.Contains(token)) return flat.ToExportValue(token);
+            // Fixed slots sometimes display the truncated value (e.g. 82.8 as 82).
+            // Both the slot and the verified level must support this correction.
+            if (slot is 1 or 2 or 3 && level < flat.All.Length
+                && int.TryParse(token, out var shown) && shown == Math.Floor(flat.Start + level * flat.Step))
+                return flat.ToExportValue(flat.All[level]);
         }
-
-        if (bestRange is null)
+        if (slot is not (1 or 2 or 3) && source.TryGetValue(stat + "%", out var ratio))
         {
-            throw new InvalidDataException($"No value rule for {rarity} {stat} ({value}).");
+            var percent = explicitPercent ? token : token + "%";
+            if (ratio.All.Contains(percent)) return ratio.ToExportValue(percent);
         }
+        throw new InvalidDataException($"{rarity} 级{stat}数值无法确认：{value}。");
+    }
 
-        return bestRange.ToExportValue(bestText);
+    private static string? NormalizedValue(string value)
+    {
+        var raw = value.Normalize(System.Text.NormalizationForm.FormKC).Replace(',', '.').Trim();
+        // OCR can include one field separator before a stat value. Keep this
+        // rule identical for main stats, substats and the level-stop cross-check.
+        if (raw is [':', >= '0' and <= '9', ..]) raw = raw[1..];
+        var token = StringMatcher.NumericToken(raw);
+        if (token != raw.Replace('O','0').Replace('o','0')) return null;
+        if (token.StartsWith('+')) token = token[1..];
+        bool percent = token.EndsWith('%');
+        if (token.Contains('.') && decimal.TryParse(percent ? token[..^1] : token,
+            System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out var numeric))
+            return numeric.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture)
+                + (percent ? "%" : "");
+        return token;
     }
 
     private static string NormalizeStatName(string stat, IReadOnlyDictionary<string, string> aliases)
@@ -217,36 +195,5 @@ public sealed class DriveDiscCleaner
         var simplified = StringMatcher.SimplifyChinese(text, keepChineseAndDigits: true);
         return simplified.Contains("套装", StringComparison.Ordinal)
             || simplified.Contains("效果", StringComparison.Ordinal);
-    }
-
-    private static IReadOnlyList<string> CandidateValueKeys(
-        IReadOnlyDictionary<string, StatValueRange> source,
-        string stat,
-        string token,
-        bool mainStat,
-        int slot)
-    {
-        if (mainStat && slot is >= 1 and <= 3)
-        {
-            return [stat];
-        }
-
-        var keys = new List<string>();
-        var percentKey = $"{stat}%";
-        var forceMainPercent = mainStat && slot >= 4 && stat is "生命值" or "攻击力" or "防御力";
-
-        if (forceMainPercent || token.Contains('%') || !source.ContainsKey(stat))
-        {
-            keys.Add(percentKey);
-        }
-
-        keys.Add(stat);
-
-        if (!keys.Contains(percentKey))
-        {
-            keys.Add(percentKey);
-        }
-
-        return keys.Distinct().ToArray();
     }
 }

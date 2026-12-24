@@ -10,7 +10,7 @@ internal readonly record struct ResourceCounterSnapshot(
     int Completed,
     int Failed);
 
-internal sealed class ResourceMonitor
+internal sealed class ResourceMonitor : IAsyncDisposable
 {
     private static readonly TimeSpan SampleInterval = TimeSpan.FromSeconds(1);
 
@@ -45,7 +45,11 @@ internal sealed class ResourceMonitor
         _path = path;
         _targetProcessName = Path.GetFileNameWithoutExtension(targetProcessName.Trim());
         _counterSnapshot = counterSnapshot;
-        _writeLog = writeLog;
+        _writeLog = message =>
+        {
+            try { writeLog(message); }
+            catch (Exception error) when (ScanCheckpoint.StorageError(error)) { }
+        };
         _scannerProcess = Process.GetCurrentProcess();
     }
 
@@ -59,6 +63,8 @@ internal sealed class ResourceMonitor
         monitor.Start();
         return monitor;
     }
+
+    public ValueTask DisposeAsync() => new(StopAsync());
 
     public async Task StopAsync()
     {
@@ -130,6 +136,8 @@ internal sealed class ResourceMonitor
                 await WriteSampleAsync(writer);
             }
 
+            // Short exports and the final OCR drain often fit between ticks.
+            await WriteSampleAsync(writer);
             await writer.FlushAsync();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

@@ -15,6 +15,7 @@ Scans/
 **/Scans/
 *.log
 *.csv
+!Tests/Fixtures/rc11-711.csv
 *.error.txt
 *.panel.png
 preview-detail-panel.png

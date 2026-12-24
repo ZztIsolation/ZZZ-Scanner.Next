@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using SharpGen.Runtime;
@@ -15,9 +16,116 @@ internal interface IWindowCaptureSource : IDisposable
     string Name { get; }
     string FrameBackendName { get; }
     string LastFrameDiagnostic => "na";
+    int Generation => 0;
+    long DxgiCachedFrameCount => 0;
+    long DxgiStallCount => 0;
     CapturedFrame CaptureFrame(Rectangle screenRect);
     Bitmap Capture(Rectangle screenRect);
     Color GetPixel(Point point);
+}
+
+internal static class FrameFreshness
+{
+    public static bool IsDistinctNewFrame(bool isNewFrame, long frameSequence, long previousSequence)
+    {
+        if (!isNewFrame)
+        {
+            return false;
+        }
+
+        return frameSequence == 0 || frameSequence != previousSequence;
+    }
+
+    public static bool IsDistinctNewFrame(CapturedFrame frame, long previousSequence) =>
+        IsDistinctNewFrame(frame.IsNewFrame, frame.FrameSequence, previousSequence);
+}
+
+internal sealed class DxgiStallException(string message, double stalledMilliseconds, long cachedFrameCount, long stallCount, Exception? inner = null)
+    : TimeoutException(message, inner)
+{
+    public double StalledMilliseconds { get; } = stalledMilliseconds;
+    public long CachedFrameCount { get; } = cachedFrameCount;
+    public long StallCount { get; } = stallCount;
+}
+
+internal sealed class DxgiTimeoutCacheState(int stallTimeoutMs = DxgiTimeoutCacheState.DefaultStallTimeoutMs)
+{
+    public const int DefaultStallTimeoutMs = 1000;
+    public const int MinStallTimeoutMs = 100;
+    public const int MaxStallTimeoutMs = 10000;
+
+    private readonly int _stallTimeoutMs = Math.Clamp(stallTimeoutMs, MinStallTimeoutMs, MaxStallTimeoutMs);
+    private double? _consecutiveTimeoutStartMs;
+
+    public int StallTimeoutMs => _stallTimeoutMs;
+    public long FrameSequence { get; private set; }
+    public bool HasCachedFrame { get; private set; }
+    public int Generation { get; private set; }
+    public long PointerOnlyCount { get; private set; }
+
+    public void Invalidate()
+    {
+        Generation++;
+        HasCachedFrame = false;
+        // Preserve both the sequence and the stall deadline across rebuilds.
+    }
+
+    public bool ObserveDesktop(long presentTime, long accumulatedFrames)
+    {
+        if (presentTime <= 0 || accumulatedFrames <= 0)
+        {
+            PointerOnlyCount++;
+            return false;
+        }
+        RecordNewFrame();
+        return true;
+    }
+    public long CachedFrameCount { get; private set; }
+    public long StallCount { get; private set; }
+
+    public static int ResolveConfiguredStallTimeoutMs(string? envValue) =>
+        int.TryParse(envValue, out var parsed)
+            ? Math.Clamp(parsed, MinStallTimeoutMs, MaxStallTimeoutMs)
+            : DefaultStallTimeoutMs;
+
+    public long RecordNewFrame()
+    {
+        _consecutiveTimeoutStartMs = null;
+        HasCachedFrame = true;
+        return ++FrameSequence;
+    }
+
+    public bool TryUseCachedFrameOnTimeout(double attemptStartMs, double nowMs, out double stalledMs)
+    {
+        _consecutiveTimeoutStartMs ??= attemptStartMs;
+        stalledMs = Math.Max(0, nowMs - _consecutiveTimeoutStartMs.Value);
+        if (stalledMs >= _stallTimeoutMs)
+        {
+            StallCount++;
+            return false;
+        }
+
+        if (!HasCachedFrame)
+        {
+            return false;
+        }
+
+        CachedFrameCount++;
+        return true;
+    }
+
+    public bool IsStalled(double attemptStartMs, double nowMs, out double stalledMs)
+    {
+        _consecutiveTimeoutStartMs ??= attemptStartMs;
+        stalledMs = Math.Max(0, nowMs - _consecutiveTimeoutStartMs.Value);
+        if (stalledMs >= _stallTimeoutMs)
+        {
+            StallCount++;
+            return true;
+        }
+
+        return false;
+    }
 }
 
 internal readonly record struct DxgiFrameBackendPolicy(bool UseRawFrames, string Name)
@@ -48,6 +156,10 @@ internal sealed class CaptureSourceCoordinator : IDisposable
     private IWindowCaptureSource _source;
     private Action<string>? _log;
     private int _foregroundWaiters;
+    private int _priorGenerations;
+    public int Generation { get { lock (_sync) return _priorGenerations + _source.Generation; } }
+    private long _archivedDxgiCachedFrameCount;
+    private long _archivedDxgiStallCount;
     private bool _disposed;
 
     public CaptureSourceCoordinator(
@@ -56,6 +168,28 @@ internal sealed class CaptureSourceCoordinator : IDisposable
     {
         _source = source;
         _fallbackFactory = fallbackFactory ?? (static () => new GdiCaptureSource());
+    }
+
+    public long DxgiCachedFrameCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _archivedDxgiCachedFrameCount + _source.DxgiCachedFrameCount;
+            }
+        }
+    }
+
+    public long DxgiStallCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _archivedDxgiStallCount + _source.DxgiStallCount;
+            }
+        }
     }
 
     public string Name
@@ -114,6 +248,23 @@ internal sealed class CaptureSourceCoordinator : IDisposable
 
     public CapturedFrame CaptureFrame(Rectangle screenRect) =>
         Execute("CaptureFrame", source => source.CaptureFrame(screenRect));
+
+    public double AcquireMilliseconds
+    {
+        get { lock (_sync) return (_source as DxgiDesktopCaptureSource)?.AcquireMilliseconds ?? 0; }
+    }
+
+    // A secondary crop belongs to an already verified desktop frame. Never acquire
+    // a second frame here or present it as another independent observation.
+    public CapturedFrame? CropCurrent(Rectangle bounds, long sequence, int generation)
+    {
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (Generation != generation || _source is not DxgiDesktopCaptureSource dxgi) return null;
+            return dxgi.CropCurrent(bounds, sequence);
+        }
+    }
 
     public Color GetPixel(Point point) =>
         Execute("GetPixel", source => source.GetPixel(point));
@@ -186,6 +337,16 @@ internal sealed class CaptureSourceCoordinator : IDisposable
         catch (Exception ex) when (_source is not GdiCaptureSource)
         {
             var activeName = _source.Name;
+            if (ex is DxgiStallException stall)
+            {
+                _log?.Invoke($"CAPTURE_DXGI_STALL: operation={operation}, active={activeName}, stalledMs={stall.StalledMilliseconds:F0}, cachedFrames={stall.CachedFrameCount}, stallCount={stall.StallCount}, reason={stall.Message}");
+            }
+            else if (string.Equals(activeName, "dxgi", StringComparison.OrdinalIgnoreCase))
+            {
+                _archivedDxgiStallCount++;
+                _log?.Invoke($"CAPTURE_DXGI_STALL: operation={operation}, active={activeName}, cachedFrames={_source.DxgiCachedFrameCount}, stallCount={_archivedDxgiStallCount + _source.DxgiStallCount}, reason={ex.GetType().Name}: {ex.Message}");
+            }
+
             ReplaceCore(_fallbackFactory());
             var frameDetail = operation == "CaptureFrame"
                 ? $", captureFrameBackend={_source.FrameBackendName}"
@@ -197,7 +358,10 @@ internal sealed class CaptureSourceCoordinator : IDisposable
 
     private void ReplaceCore(IWindowCaptureSource source)
     {
+        _priorGenerations += _source.Generation + 1;
         var previous = _source;
+        _archivedDxgiCachedFrameCount += previous.DxgiCachedFrameCount;
+        _archivedDxgiStallCount += previous.DxgiStallCount;
         _source = source;
         previous.Dispose();
     }
@@ -213,6 +377,8 @@ internal abstract class CapturedFrame : IDisposable
     public abstract int Width { get; }
     public abstract int Height { get; }
     public abstract string BackendName { get; }
+    public virtual bool IsNewFrame => true;
+    public virtual long FrameSequence => 0;
     public Size Size => new(Width, Height);
     public abstract Color GetPixel(int x, int y);
     public abstract Bitmap ToBitmap();
@@ -232,9 +398,17 @@ internal sealed class GdiCaptureSource : IWindowCaptureSource
     public Bitmap Capture(Rectangle screenRect)
     {
         var image = new Bitmap(screenRect.Width, screenRect.Height);
-        using var graphics = Graphics.FromImage(image);
-        graphics.CopyFromScreen(screenRect.Location, Point.Empty, screenRect.Size);
-        return image;
+        try
+        {
+            using var graphics = Graphics.FromImage(image);
+            graphics.CopyFromScreen(screenRect.Location, Point.Empty, screenRect.Size);
+            return image;
+        }
+        catch
+        {
+            image.Dispose();
+            throw;
+        }
     }
 
     public Color GetPixel(Point point)
@@ -252,6 +426,9 @@ internal sealed class GdiCaptureSource : IWindowCaptureSource
 
 internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
 {
+    private const int AcquireTimeoutMs = 80;
+    private const int MaxCachedStagingTextures = 16;
+
     private readonly IDXGIFactory1 _factory;
     private readonly IDXGIAdapter1 _adapter;
     private readonly IDXGIOutput _output;
@@ -260,8 +437,15 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _context;
     private readonly Rectangle _desktopBounds;
-    private ID3D11Texture2D? _stagingTexture;
-    private Size _stagingSize;
+    private readonly DxgiTimeoutCacheState _timeoutState;
+    public int Generation => _timeoutState.Generation;
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private readonly Dictionary<Size, ID3D11Texture2D> _stagingTextures = new();
+    private ID3D11Texture2D? _desktopCacheTexture;
+    private uint _desktopCacheWidth;
+    private uint _desktopCacheHeight;
+    private Format _desktopCacheFormat;
+    private long _lastPresentTime;
     private bool _needsDuplicationReset;
     private bool _disposed;
     private string _lastFrameDiagnostic = "na";
@@ -274,7 +458,8 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
         IDXGIOutputDuplication duplication,
         ID3D11Device device,
         ID3D11DeviceContext context,
-        Rectangle desktopBounds)
+        Rectangle desktopBounds,
+        int stallTimeoutMs)
     {
         _factory = factory;
         _adapter = adapter;
@@ -284,16 +469,22 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
         _device = device;
         _context = context;
         _desktopBounds = desktopBounds;
+        _timeoutState = new DxgiTimeoutCacheState(stallTimeoutMs);
     }
 
     public string Name => "dxgi";
     public string FrameBackendName => FramePolicy.UseRawFrames ? "dxgi-raw" : "bitmap-fallback";
     public string LastFrameDiagnostic => _lastFrameDiagnostic;
+    public long DxgiCachedFrameCount => _timeoutState.CachedFrameCount;
+    public long DxgiStallCount => _timeoutState.StallCount;
 
     private static DxgiFrameBackendPolicy FramePolicy => DxgiFrameBackendPolicy.Current;
 
-    public static DxgiDesktopCaptureSource Create(Rectangle clientScreenRect)
+    public static DxgiDesktopCaptureSource Create(Rectangle clientScreenRect, int? stallTimeoutMs = null)
     {
+        var resolvedStallTimeoutMs = stallTimeoutMs is int configured
+            ? Math.Clamp(configured, DxgiTimeoutCacheState.MinStallTimeoutMs, DxgiTimeoutCacheState.MaxStallTimeoutMs)
+            : DxgiTimeoutCacheState.ResolveConfiguredStallTimeoutMs(Environment.GetEnvironmentVariable("ZZZ_SCANNER_DXGI_STALL_TIMEOUT_MS"));
         var factory = CreateDXGIFactory1<IDXGIFactory1>();
         IDXGIAdapter1? selectedAdapter = null;
         IDXGIOutput? selectedOutput = null;
@@ -365,7 +556,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             result.CheckError();
             output1 = selectedOutput.QueryInterface<IDXGIOutput1>();
             duplication = output1.DuplicateOutput(device);
-            return new DxgiDesktopCaptureSource(factory, selectedAdapter, selectedOutput, output1, duplication, device, context, selectedBounds);
+            return new DxgiDesktopCaptureSource(factory, selectedAdapter, selectedOutput, output1, duplication, device, context, selectedBounds, resolvedStallTimeoutMs);
         }
         catch
         {
@@ -389,7 +580,8 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
     {
         return FramePolicy.UseRawFrames
             ? CaptureRawFrame(screenRect)
-            : new BitmapCapturedFrame(CaptureBitmap(screenRect), FrameBackendName);
+            : CaptureFromDesktop(screenRect, (texture, size, isNewFrame, frameSequence) =>
+                new BitmapCapturedFrame(CopyTextureToBitmap(texture, size, isNewFrame, frameSequence), FrameBackendName, isNewFrame, frameSequence));
     }
 
     private Bitmap CaptureBitmap(Rectangle screenRect)
@@ -402,7 +594,29 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
         return CaptureFromDesktop(screenRect, CopyTextureToFrame);
     }
 
-    private T CaptureFromDesktop<T>(Rectangle screenRect, Func<ID3D11Texture2D, Size, T> copy)
+    internal double AcquireMilliseconds { get; private set; }
+
+    internal CapturedFrame? CropCurrent(Rectangle bounds, long sequence)
+    {
+        if (sequence <= 0 || sequence != _timeoutState.FrameSequence || !_timeoutState.HasCachedFrame
+            || _desktopCacheTexture is null || !_desktopBounds.Contains(bounds) || _needsDuplicationReset)
+            return null;
+        bounds.Offset(-_desktopBounds.Left, -_desktopBounds.Top);
+        var box = new Vortice.Mathematics.Box(bounds.Left, bounds.Top, 0, bounds.Right, bounds.Bottom, 1);
+        try
+        {
+            var staging = EnsureStagingTexture(bounds.Size);
+            _context.CopySubresourceRegion(staging, 0, 0, 0, 0, _desktopCacheTexture, 0, box);
+            return CopyTextureToFrame(staging, bounds.Size, false, sequence);
+        }
+        catch (SharpGenException)
+        {
+            _needsDuplicationReset = true;
+            return null;
+        }
+    }
+
+    private T CaptureFromDesktop<T>(Rectangle screenRect, Func<ID3D11Texture2D, Size, bool, long, T> copy)
     {
         if (_disposed)
         {
@@ -419,62 +633,91 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             throw new InvalidOperationException($"DXGI 截图范围 {screenRect} 超出当前显示器范围 {_desktopBounds}。");
         }
 
-        IDXGIResource? resource = null;
-        var frameAcquired = false;
-        try
+        var sourceBox = new Vortice.Mathematics.Box(localRect.Left, localRect.Top, 0, localRect.Right, localRect.Bottom, 1);
+        DxgiStallException Stall(double ms, Exception? inner = null) =>
+            new($"DXGI 连续 {ms:F0}ms 没有更新桌面画面。", ms,
+                _timeoutState.CachedFrameCount, _timeoutState.StallCount, inner);
+
+        T Cached(string reason, double ms)
         {
-            if (_needsDuplicationReset)
-            {
-                ResetDuplication();
-            }
-
-            var result = _duplication.AcquireNextFrame(80, out var frameInfo, out resource);
-            if (result == Vortice.DXGI.ResultCode.InvalidCall)
-            {
-                ResetDuplication();
-                result = _duplication.AcquireNextFrame(80, out frameInfo, out resource);
-            }
-
-            if (result == Vortice.DXGI.ResultCode.WaitTimeout)
-            {
-                throw new TimeoutException("DXGI AcquireNextFrame 超时。");
-            }
-
-            result.CheckError();
-            if (resource is null)
-            {
-                throw new InvalidOperationException("DXGI AcquireNextFrame 未返回桌面资源。");
-            }
-
-            frameAcquired = true;
-            _lastFrameDiagnostic = $"dxgiPresent={frameInfo.LastPresentTime};dxgiAccumulated={frameInfo.AccumulatedFrames}";
-            using var texture = resource.QueryInterface<ID3D11Texture2D>();
             var staging = EnsureStagingTexture(screenRect.Size);
-            var sourceBox = new Vortice.Mathematics.Box(localRect.Left, localRect.Top, 0, localRect.Right, localRect.Bottom, 1);
-            _context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, sourceBox);
-            return copy(staging, screenRect.Size);
+            _context.CopySubresourceRegion(staging, 0, 0, 0, 0, _desktopCacheTexture!, 0, sourceBox);
+            _lastFrameDiagnostic = $"dxgiPresent=0;dxgiSeq={_timeoutState.FrameSequence};dxgiNew=False;source={reason};dxgiStallMs={ms:F0};pointerOnly={_timeoutState.PointerOnlyCount}";
+            return copy(staging, screenRect.Size, false, _timeoutState.FrameSequence);
         }
-        catch (SharpGenException ex) when (ex.ResultCode == Vortice.DXGI.ResultCode.WaitTimeout)
-        {
-            throw new TimeoutException("DXGI AcquireNextFrame 超时。", ex);
-        }
-        finally
-        {
-            if (frameAcquired)
-            {
-                try
-                {
-                    _duplication.ReleaseFrame().CheckError();
-                }
-                catch
-                {
-                    // A release failure should not invalidate an already copied frame.
-                    // The next capture rebuilds the duplication session before acquiring.
-                    _needsDuplicationReset = true;
-                }
-            }
 
-            resource?.Dispose();
+        var rebuilt = false;
+        while (true)
+        {
+            IDXGIResource? resource = null;
+            var frameAcquired = false;
+            var attemptStartMs = _clock.Elapsed.TotalMilliseconds;
+            try
+            {
+                if (_needsDuplicationReset)
+                {
+                    rebuilt = true;
+                    ResetDuplication();
+                }
+
+                var acquire = Stopwatch.GetTimestamp();
+                var result = _duplication.AcquireNextFrame(AcquireTimeoutMs, out var frameInfo, out resource);
+                AcquireMilliseconds += Stopwatch.GetElapsedTime(acquire).TotalMilliseconds;
+                result.CheckError();
+                frameAcquired = true;
+                if (resource is null)
+                    throw new InvalidOperationException("DXGI 未返回桌面资源。");
+
+                _lastPresentTime = frameInfo.LastPresentTime;
+                if (!_timeoutState.ObserveDesktop(_lastPresentTime, frameInfo.AccumulatedFrames))
+                {
+                    // AcquireNextFrame can succeed on a pointer-only update. Always release
+                    // that acquisition, even if we do not have a usable texture yet.
+                    if (_timeoutState.IsStalled(attemptStartMs, _clock.Elapsed.TotalMilliseconds, out var stalled))
+                        throw Stall(stalled);
+                    if (!_timeoutState.HasCachedFrame || _desktopCacheTexture is null) continue;
+                    return Cached("pointer", stalled);
+                }
+
+                var frameSequence = _timeoutState.FrameSequence;
+                using var texture = resource.QueryInterface<ID3D11Texture2D>();
+                var cacheTexture = EnsureDesktopCacheTexture(texture.Description);
+                _context.CopyResource(cacheTexture, texture);
+                var staging = EnsureStagingTexture(screenRect.Size);
+                _context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, sourceBox);
+                _lastFrameDiagnostic = $"dxgiPresent={_lastPresentTime};dxgiAccumulated={frameInfo.AccumulatedFrames};dxgiSeq={frameSequence};dxgiNew=True;generation={Generation}";
+                return copy(staging, screenRect.Size, true, frameSequence);
+            }
+            catch (SharpGenException ex) when (!frameAcquired && ex.ResultCode == Vortice.DXGI.ResultCode.WaitTimeout)
+            {
+                if (_timeoutState.TryUseCachedFrameOnTimeout(attemptStartMs, _clock.Elapsed.TotalMilliseconds, out var stalled)
+                    && _desktopCacheTexture is not null)
+                    return Cached("timeout", stalled);
+                if (stalled >= _timeoutState.StallTimeoutMs) throw Stall(stalled, ex);
+            }
+            catch (SharpGenException ex) when (!frameAcquired && !rebuilt &&
+                (ex.ResultCode == Vortice.DXGI.ResultCode.InvalidCall || ex.ResultCode == Vortice.DXGI.ResultCode.AccessLost))
+            {
+                _needsDuplicationReset = true;
+            }
+            finally
+            {
+                if (frameAcquired)
+                {
+                    try
+                    {
+                        _duplication.ReleaseFrame().CheckError();
+                    }
+                    catch
+                    {
+                        // A release failure should not invalidate an already copied frame.
+                        // The next capture rebuilds the duplication session before acquiring.
+                        _needsDuplicationReset = true;
+                    }
+                }
+
+                resource?.Dispose();
+            }
         }
     }
 
@@ -494,7 +737,14 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
         }
 
         _disposed = true;
-        SafeDispose(_stagingTexture);
+        foreach (var staging in _stagingTextures.Values)
+        {
+            SafeDispose(staging);
+        }
+
+        _stagingTextures.Clear();
+        SafeDispose(_desktopCacheTexture);
+        _desktopCacheTexture = null;
         SafeDispose(_duplication);
         SafeDispose(_output1);
         SafeDispose(_output);
@@ -517,22 +767,63 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
 
     private void ResetDuplication()
     {
+        _timeoutState.Invalidate();
+        SafeDispose(_desktopCacheTexture);
+        _desktopCacheTexture = null;
         SafeDispose(_duplication);
 
         _duplication = _output1.DuplicateOutput(_device);
         _needsDuplicationReset = false;
     }
 
-    private ID3D11Texture2D EnsureStagingTexture(Size size)
+    private ID3D11Texture2D EnsureDesktopCacheTexture(Texture2DDescription sourceDesc)
     {
-        if (_stagingTexture is not null && _stagingSize == size)
+        if (_desktopCacheTexture is not null
+            && _desktopCacheWidth == sourceDesc.Width
+            && _desktopCacheHeight == sourceDesc.Height
+            && _desktopCacheFormat == sourceDesc.Format)
         {
-            return _stagingTexture;
+            return _desktopCacheTexture;
         }
 
-        _stagingTexture?.Dispose();
-        _stagingSize = size;
-        _stagingTexture = _device.CreateTexture2D(new Texture2DDescription
+        SafeDispose(_desktopCacheTexture);
+        _desktopCacheWidth = sourceDesc.Width;
+        _desktopCacheHeight = sourceDesc.Height;
+        _desktopCacheFormat = sourceDesc.Format;
+        _desktopCacheTexture = _device.CreateTexture2D(new Texture2DDescription
+        {
+            Width = sourceDesc.Width,
+            Height = sourceDesc.Height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = sourceDesc.Format,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.None,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None
+        });
+        return _desktopCacheTexture;
+    }
+
+    private ID3D11Texture2D EnsureStagingTexture(Size size)
+    {
+        if (_stagingTextures.TryGetValue(size, out var cached))
+        {
+            return cached;
+        }
+
+        if (_stagingTextures.Count >= MaxCachedStagingTextures)
+        {
+            foreach (var existing in _stagingTextures.Values)
+            {
+                SafeDispose(existing);
+            }
+
+            _stagingTextures.Clear();
+        }
+
+        var created = _device.CreateTexture2D(new Texture2DDescription
         {
             Width = (uint)size.Width,
             Height = (uint)size.Height,
@@ -545,10 +836,11 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             CPUAccessFlags = CpuAccessFlags.Read,
             MiscFlags = ResourceOptionFlags.None
         });
-        return _stagingTexture;
+        _stagingTextures[size] = created;
+        return created;
     }
 
-    private CapturedFrame CopyTextureToFrame(ID3D11Texture2D texture, Size size)
+    private CapturedFrame CopyTextureToFrame(ID3D11Texture2D texture, Size size, bool isNewFrame, long frameSequence)
     {
         var mapped = _context.Map(texture, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try
@@ -556,12 +848,17 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             var rowBytes = checked(size.Width * 4);
             var byteLength = checked(rowBytes * size.Height);
             var buffer = ArrayPool<byte>.Shared.Rent(byteLength);
-            for (var y = 0; y < size.Height; y++)
+            try
             {
-                Marshal.Copy(IntPtr.Add(mapped.DataPointer, checked((int)(y * mapped.RowPitch))), buffer, y * rowBytes, rowBytes);
+                for (var y = 0; y < size.Height; y++)
+                    Marshal.Copy(IntPtr.Add(mapped.DataPointer, checked((int)(y * mapped.RowPitch))), buffer, y * rowBytes, rowBytes);
+                return new BgraCapturedFrame(size.Width, size.Height, rowBytes, buffer, byteLength, FrameBackendName, isNewFrame, frameSequence);
             }
-
-            return new BgraCapturedFrame(size.Width, size.Height, rowBytes, buffer, byteLength, FrameBackendName);
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                throw;
+            }
         }
         finally
         {
@@ -576,30 +873,40 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
         }
     }
 
-    private Bitmap CopyTextureToBitmap(ID3D11Texture2D texture, Size size)
+    private Bitmap CopyTextureToBitmap(ID3D11Texture2D texture, Size size, bool isNewFrame, long frameSequence)
     {
+        _ = isNewFrame;
+        _ = frameSequence;
         var mapped = _context.Map(texture, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try
         {
             var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
-            var bounds = new Rectangle(0, 0, size.Width, size.Height);
-            var data = bitmap.LockBits(bounds, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
             try
             {
-                var rowBytes = size.Width * 4;
-                var buffer = new byte[rowBytes];
-                for (var y = 0; y < size.Height; y++)
+                var bounds = new Rectangle(0, 0, size.Width, size.Height);
+                var data = bitmap.LockBits(bounds, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try
                 {
-                    Marshal.Copy(IntPtr.Add(mapped.DataPointer, checked((int)(y * mapped.RowPitch))), buffer, 0, rowBytes);
-                    Marshal.Copy(buffer, 0, IntPtr.Add(data.Scan0, y * data.Stride), rowBytes);
+                    var rowBytes = size.Width * 4;
+                    var buffer = new byte[rowBytes];
+                    for (var y = 0; y < size.Height; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(mapped.DataPointer, checked((int)(y * mapped.RowPitch))), buffer, 0, rowBytes);
+                        Marshal.Copy(buffer, 0, IntPtr.Add(data.Scan0, y * data.Stride), rowBytes);
+                    }
                 }
-            }
-            finally
-            {
-                bitmap.UnlockBits(data);
-            }
+                finally
+                {
+                    bitmap.UnlockBits(data);
+                }
 
-            return bitmap;
+                return bitmap;
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
         }
         finally
         {
@@ -629,18 +936,24 @@ internal sealed class BitmapCapturedFrame : CapturedFrame
 {
     internal Bitmap BorrowBitmap => _bitmap ?? throw new ObjectDisposedException(nameof(BitmapCapturedFrame));
     private readonly string _backendName;
+    private readonly bool _isNewFrame;
+    private readonly long _frameSequence;
     private Bitmap? _bitmap;
     private bool _bitmapTaken;
 
-    public BitmapCapturedFrame(Bitmap bitmap, string backendName)
+    public BitmapCapturedFrame(Bitmap bitmap, string backendName, bool isNewFrame = true, long frameSequence = 0)
     {
         _bitmap = bitmap;
         _backendName = backendName;
+        _isNewFrame = isNewFrame;
+        _frameSequence = frameSequence;
     }
 
     public override int Width => _bitmap?.Width ?? 0;
     public override int Height => _bitmap?.Height ?? 0;
     public override string BackendName => _backendName;
+    public override bool IsNewFrame => _isNewFrame;
+    public override long FrameSequence => _frameSequence;
 
     public override Color GetPixel(int x, int y)
     {
@@ -671,8 +984,18 @@ internal sealed class BgraCapturedFrame : CapturedFrame
     private byte[]? _buffer;
     private readonly int _length;
     private readonly string _backendName;
+    private readonly bool _isNewFrame;
+    private readonly long _frameSequence;
 
-    public BgraCapturedFrame(int width, int height, int stride, byte[] buffer, int length, string backendName)
+    public BgraCapturedFrame(
+        int width,
+        int height,
+        int stride,
+        byte[] buffer,
+        int length,
+        string backendName,
+        bool isNewFrame = true,
+        long frameSequence = 0)
     {
         Width = width;
         Height = height;
@@ -680,12 +1003,16 @@ internal sealed class BgraCapturedFrame : CapturedFrame
         _buffer = buffer;
         _length = length;
         _backendName = backendName;
+        _isNewFrame = isNewFrame;
+        _frameSequence = frameSequence;
     }
 
     public override int Width { get; }
     public override int Height { get; }
     public int Stride { get; }
     public override string BackendName => _backendName;
+    public override bool IsNewFrame => _isNewFrame;
+    public override long FrameSequence => _frameSequence;
 
     public override Color GetPixel(int x, int y)
     {
@@ -700,22 +1027,30 @@ internal sealed class BgraCapturedFrame : CapturedFrame
     {
         var buffer = _buffer ?? throw new ObjectDisposedException(nameof(BgraCapturedFrame));
         var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
-        var bounds = new Rectangle(0, 0, Width, Height);
-        var data = bitmap.LockBits(bounds, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         try
         {
-            var rowBytes = Width * 4;
-            for (var y = 0; y < Height; y++)
+            var bounds = new Rectangle(0, 0, Width, Height);
+            var data = bitmap.LockBits(bounds, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                Marshal.Copy(buffer, y * Stride, IntPtr.Add(data.Scan0, y * data.Stride), rowBytes);
+                var rowBytes = Width * 4;
+                for (var y = 0; y < Height; y++)
+                {
+                    Marshal.Copy(buffer, y * Stride, IntPtr.Add(data.Scan0, y * data.Stride), rowBytes);
+                }
             }
-        }
-        finally
-        {
-            bitmap.UnlockBits(data);
-        }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
 
-        return bitmap;
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
     }
 
     public override void Dispose()

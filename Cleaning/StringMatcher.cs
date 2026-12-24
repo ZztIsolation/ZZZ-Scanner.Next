@@ -24,10 +24,11 @@ public static class StringMatcher
         return string.Concat(text.Where(c => IsChinese(c) || char.IsDigit(c))).Trim();
     }
 
-    public static MatchResult BestMatch(IEnumerable<string> candidates, string text, float factor = 0.45f)
+    public static MatchResult BestMatch(IEnumerable<string> candidates, string text, float factor = 0.45f, bool requireUnique = false)
     {
         var normalizedText = NormalizeForDistance(text);
         var best = text;
+        var tied = false;
         var bestDistance = normalizedText.Length == 0 ? int.MaxValue : normalizedText.Length;
 
         foreach (var candidate in candidates.Where(c => !string.IsNullOrWhiteSpace(c)))
@@ -38,9 +39,12 @@ public static class StringMatcher
             {
                 bestDistance = distance;
                 best = candidate;
+                tied = false;
             }
+            else if (distance == bestDistance && candidate != best) tied = true;
         }
 
+        if (requireUnique && tied) throw new InvalidDataException($"属性名称存在多个匹配：{text}。");
         var maxLength = Math.Max(NormalizeForDistance(best).Length, normalizedText.Length);
         var score = maxLength == 0 ? 1f : 1f - (float)bestDistance / maxLength;
         return score >= factor ? new MatchResult(best, score) : new MatchResult(text, score);
