@@ -64,8 +64,13 @@ internal sealed class SelectionAnchorBaselineGate(SelectionGridCell expected, in
     public SelectionGridCell? LastObserved { get; private set; }
     public bool Confirmed => MatchingFrames >= _requiredFrames;
 
-    public bool Observe(SelectionAnchorObservation? anchor, bool stableWithPrevious)
+    public bool Observe(SelectionAnchorObservation? anchor, bool stableWithPrevious, bool isNewFrame = true)
     {
+        if (!isNewFrame)
+        {
+            return Confirmed;
+        }
+
         Observations++;
         LastObserved = anchor is { Unique: true, Row: int row, Column: int column }
             ? new SelectionGridCell(row, column)

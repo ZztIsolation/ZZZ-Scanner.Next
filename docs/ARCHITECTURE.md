@@ -2,19 +2,19 @@
 
 ## Pipeline
 
-1. `MainForm` 读取用户设置并创建 `ScanOptions`。
-2. `ScanController` 找到 `ZenlessZoneZero` 主窗口。
-3. `GameWindow` 前置窗口、点击驱动盘页签、滚到列表顶部。
+1. GUI、命令行或网页请求创建 `ScanOptions`。
+2. `ScanController` 先申请当前 Windows 会话的输入使用权，再找到游戏主窗口。1.0.54 的扫描任务与三种输入诊断共用命名对象 `Local\ZZZScannerNext.ActiveInput`。持有它的任务结束前，其他新版进程（包括普通权限进程遇到高权限进程持有该对象时的拒绝访问）均返回忙碌。旧版本和用户鼠标不受这个标记约束。
+3. `GameWindow` 将窗口置前，校准截图。控制器先确认仓库页面，再按当前列表状态回顶。短仓单独确认首尾。有滚动条时，最终回顶复核要求滑块精确抵达轨道起点，并有至少 5 个连续像素。
 4. 扫描线程 OCR 仓库数量，默认使用 `OverlapSignaturePage`：按固定 `4 x 9` 页面模型维护当前可视顶部逻辑行，并用已扫逻辑行集合做去重；首屏扫描视觉第 1、2、3 行，中途优先扫描未读的新行，底部补扫视觉第 4 行。
 5. 扫描线程按 profile 中的相对坐标逐格点击。
 6. 点击后用小区域色相/RGB 混合判断格子品质，官方扫描只接受 S 级。
 7. 截取右侧详情面板，按 profile 中的 ROI 裁剪名称、等级、主属性，以及 0-4 组连续副词条。
-8. 截图任务进入较大的 `BlockingCollection`，扫描线程可继续向后采集。
-9. 多个 OCR worker 各自持有 ONNX Runtime session，并行执行 PP-OCRv5 识别。
-10. OCR 结果按序号归并后进入 `DriveDiscCleaner`/导出流程，避免多线程乱序影响重复保护。
-11. `DriveDiscCleaner` 用 wiki 数据做编辑距离纠错和数值合法化。
-12. 重复保护器对去序号结果做 fingerprint，连续重复达到一行时取消扫描并写入日志。
-13. GUI 实时显示结果，结束后写入 `Scans/<time>/export.json`。
+8. 采集线程在分配序号前取得一个名额，首对、普通格和缓冲行共用同一上限。图片成功加入输入队列后由识别线程或收尾逻辑释放。
+9. 各识别线程持有独立的 ONNX Runtime 会话。识别后用 `DriveDiscCleaner` 核对属性、槽位和数值，再发送成功、单件失败或等级停止结果。
+10. 消费线程按序提交。首件迟到时继续接收后续结果，只有采集线程等待名额。连续提交成功或失败的条目后归还相应名额。用户取消、工作线程或消费线程异常会解除采集等待。
+11. 采集结束先关闭输入，等待工作线程退出，释放剩余截图，再关闭结果队列并等待按序提交结束。最后写出导出文件并补一次资源采样。资源记录不包含网页收到通知的时间。
+12. 重复保护器检查有位置证据的格子是否已使用。相邻详情完全一致时仍需验证目标切换。没有位置证据的旧路径还会统计连续重复次数。
+13. 正常任务写入 `export.json`。部分结果写入 `export.partial.json`。限量成功时单独报告未覆盖全仓，接收端按任务状态、覆盖范围、消息完整性和发起账号的清理授权决定如何导入。
 
 ## Non-Invasive Boundary
 
@@ -28,8 +28,7 @@
 ## Helper Trust Boundary
 
 网页先向 `ZZZ-Scanner-Helper` 的 loopback HTTP 服务申请一次性令牌，再通过带令牌的 WebSocket 连接 Helper。
-旧版直连 scanner WebSocket 只接受项目白名单中的浏览器 `Origin`；所有 WebSocket 消息都有 256 KiB 上限，
-scanner host 通过全局锁保证同一时间只运行一个扫描任务。
+旧版直连 scanner WebSocket 只接受项目白名单中的浏览器 `Origin`。扫描器接收单条消息的上限为 256 KiB。单个服务进程限制并发任务，跨进程输入保护由控制器负责。
 
 Helper 只允许通过 HTTPS 下载远程 manifest/扫描器包，本地开发可使用 loopback HTTP。
 schema v2 manifest 同时描述 framework-dependent 和 self-contained 包；Helper 检查 OS build、x64 架构、
@@ -38,7 +37,7 @@ schema v2 manifest 同时描述 framework-dependent 和 self-contained 包；Hel
 最低 Helper 版本、scanner 版本、SHA-256、压缩/展开大小和单文件 EXE 入口校验；
 所有安装、临时目录和入口路径都必须位于 `%LOCALAPPDATA%\ZZZScannerNext` 对应根目录内。
 
-缓存包的 SHA-256 验证通过后，Helper 会把 ZIP 内每个文件与已安装 runtime 逐一比较。
+当前 schema v3 清单包含各文件的路径、大小和 SHA-256，Helper 据此核对已安装的运行文件。旧格式使用经过校验的缓存包逐项比较。
 `Scans` 和 `StabilitySuites` 作为运行时输出目录不参与“额外文件”拒绝规则；其它缺失、篡改或额外文件会触发重新安装。
 浏览器会话结束时，Helper 会关闭内部 WebSocket 并终止本次会话创建的 scanner 子进程。
 

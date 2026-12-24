@@ -25,9 +25,8 @@ public sealed partial class ScanController
     private const int VerifiedScrollDetentBurstCount = 1;
     private const int VerifiedScrollDetentBurstIntervalMs = 20;
     private const int VerifiedScrollHoverSettleMilliseconds = 40;
-    private const int VerifiedScrollReleaseSamples = 6;
+    private const int VerifiedScrollReleaseSamples = 12;
     private const int VerifiedScrollReleaseStableFrames = 2;
-    private const int ConsecutiveIdenticalDuplicateThreshold = 3;
     private const int SignatureColumns = 8;
     private const int SignatureRows = 4;
     private const int NativeEdgeClickTimeoutMilliseconds = 800;
@@ -43,11 +42,43 @@ public sealed partial class ScanController
         _wikiData = wikiData;
     }
 
+    private const string ActiveInputMutexName = @"Local\ZZZScannerNext.ActiveInput";
+
+    // Each browser connection can launch its own process. The named handle
+    // exists for exactly one scan, even when continuations switch threads.
+    internal static IDisposable ReserveInput() => ReserveInput(ActiveInputMutexName);
+
+    internal static IDisposable ReserveInput(string name) => ReserveInput(
+        () =>
+        {
+            var marker = new Mutex(false, name, out bool created);
+            if (created) return marker;
+            marker.Dispose();
+            return null;
+        });
+
+    internal static IDisposable ReserveInput(Func<IDisposable?> tryAcquire)
+    {
+        try
+        {
+            if (tryAcquire() is { } reservation) return reservation;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // An elevated scanner holding the session mutex denies access to
+            // a non-elevated caller; treat that identically to scan_busy.
+        }
+        throw new ScannerFailureException("scan_busy", "正在扫描驱动盘",
+            "已有扫描任务正在操作游戏。", "请等待当前扫描结束后重试。");
+    }
+
     public async Task<ScanSessionResult> ScanAsync(
         ScanOptions options,
         IProgress<ScanProgress> progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action<string>? directoryCreated = null,
+        Func<bool>? claimTerminal = null)
     {
+        using var inputReservation = ReserveInput();
         var requestedFastMode = options.FastMode;
         ScanModeDefaults.ApplyFastSafety(options);
         var fastModeActive = false;
@@ -95,6 +126,8 @@ public sealed partial class ScanController
         profile ??= _profiles.ResolveRequired(profileName);
 
         var outputDir = AppPaths.CreateScanDirectory();
+        var sessionClock = Stopwatch.StartNew();
+        directoryCreated?.Invoke(outputDir);
         using var scanLog = new ScanLog(Path.Combine(outputDir, "scan.log"));
         var results = new ConcurrentBag<DriveDiscExport>();
         var ocrWorkerCount = ResolveOcrWorkerCount(options);
@@ -105,9 +138,10 @@ public sealed partial class ScanController
         {
             queueCapacity = Math.Min(queueCapacity, Math.Max(ocrWorkerCount * Math.Max(1, options.OcrBatchSize) * 2, requestedQueueCapacity));
         }
-        var queue = new BlockingCollection<DiscCapture>(boundedCapacity: queueCapacity);
-        var ocrResults = new BlockingCollection<OcrWorkResult>(boundedCapacity: queueCapacity);
-        var counters = new Counters();
+        using var queue = new BlockingCollection<DiscCapture>(boundedCapacity: queueCapacity);
+        using var ocrResults = new BlockingCollection<OcrWorkResult>(boundedCapacity: queueCapacity);
+        using var outstanding = new SemaphoreSlim(queueCapacity, queueCapacity);
+        var counters = new Counters { UserCancellation = cancellationToken, Outstanding = outstanding };
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var traversalMode = ResolveTraversalMode(options, profile);
         var rowAdvanceMode = ResolveRowAdvanceMode(options, profile);
@@ -118,23 +152,8 @@ public sealed partial class ScanController
             throw new ArgumentException("NativeEdgeClick row advance requires OverlapSignaturePage traversal.");
         }
         var duplicateGuard = new DuplicateGuard(Math.Max(1, profile.DuplicateRowThreshold));
-        var adaptiveTimingActive = options.AdaptiveTiming ?? requestedFastMode;
-        var panelStability = new PanelStabilitySelector(options.PanelStabilityMode);
-        var runtimeState = new ScanRuntimeState(
-            QuickPanelAcceptEnabled: false,
-            adaptiveTimingActive,
-            adaptiveTimingActive ? new AdaptiveTimingState() : null,
-            adaptiveTimingActive ? new AdaptiveOcrThrottle(queueCapacity) : null,
-            panelStability,
-            new PanelProbeHealth(),
-            new ProfileHealthGate(),
-            options.PanelAcceptMode,
-            options.PostScrollPanelAcceptMode,
-            options.PanelFloorMode,
-            Math.Clamp(options.PanelMinAcceptFloorMs, 90, 120),
-            Math.Clamp(options.SameRowPanelMinAcceptFloorMs, 100, 120),
-            Math.Clamp(options.PostScrollPanelMinAcceptFloorMs, 100, 120),
-            EffectiveScrollTickDelay(profile, options.ScrollTickDelayOverrideMs));
+        var runtimeState = CreateRuntime(options, profile, queueCapacity);
+        var adaptiveTimingActive = runtimeState.AdaptiveTimingActive;
         runtimeState.Anchor = ResolveSelectionAnchor(options, profile, scanLog);
         if (rowAdvanceMode != RowAdvanceMode.WheelVerified && runtimeState.Anchor.Enabled)
         {
@@ -145,6 +164,7 @@ public sealed partial class ScanController
             scanLog.WriteEvent("ROW_ADVANCE_MODE_OVERRIDDEN", "from=NativeEdgeClick, to=WheelVerified, reason=game_behavior_changed");
         if (rowAdvanceMode == RowAdvanceMode.NativeEdgeClick)
             scanLog.WriteEvent("EDGE_CLICK_GAME_BEHAVIOR_WARNING", "reason=last_row_click_no_longer_scrolls_since_2026_11");
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=1.0.54");
         scanLog.Write($"SelectionAnchorMode={runtimeState.Anchor.Mode}, SelectionAnchorSource={runtimeState.Anchor.Source}");
 
         scanLog.Write($"AppVersion={AppInfo.Version}, AssemblyVersion={AppInfo.AssemblyVersion}, FileVersion={AppInfo.FileVersion}, ExecutablePath={AppInfo.ExecutablePath}, ExecutableLastWriteTime={AppInfo.ExecutableLastWriteTime?.ToString("O") ?? "unknown"}, RuntimeDirectory={AppInfo.BaseDirectory}");
@@ -182,7 +202,7 @@ public sealed partial class ScanController
         }
         FastOcrAssistEngine? fastOcrAssist = null;
         FastOcrAssistRecorder? fastOcrAssistRecorder = null;
-        var resourceMonitor = ResourceMonitor.Start(
+        await using var resourceMonitor = ResourceMonitor.Start(
             Path.Combine(outputDir, "resource.csv"),
             options.ProcessName,
             () => new ResourceCounterSnapshot(
@@ -194,6 +214,7 @@ public sealed partial class ScanController
         Exception? pendingException = null;
         Exception? ocrException = null;
         ScanSessionDiagnostics? sessionDiagnostics = null;
+        var captureCompleted = false;
         var drainingQueuedOcrAfterFailure = false;
 
         try
@@ -205,6 +226,8 @@ public sealed partial class ScanController
                 window.BringToFront();
             }
 
+            window.FocusStatus = message => Report(progress, counters, message);
+            await window.CalibrateAsync(linked.Token);
             window.ConfigureCaptureMode(options.CaptureMode, scanLog.Write);
 
             Report(progress, counters, $"窗口客户区：{window.ClientScreenRect.Width} x {window.ClientScreenRect.Height}，DPI：{window.Dpi}，坐标倍率：{window.CoordinateScale:F2}");
@@ -228,7 +251,6 @@ public sealed partial class ScanController
             using var inventoryRecognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, ocrIntraOpThreads);
             Task[] ocrWorkers = [];
             var resultConsumer = Task.CompletedTask;
-            var captureCompleted = false;
 
             try
             {
@@ -240,7 +262,21 @@ public sealed partial class ScanController
                     progress,
                     counters,
                     scanLog,
-                    linked.Token);
+                    linked.Token,
+                    allowUnknown: traversalMode == ScanTraversalMode.OverlapSignaturePage
+                        && rowAdvanceMode == RowAdvanceMode.WheelVerified && runtimeState.Anchor.Verify,
+                    maskCount: options.DebugUnknownCount);
+                if (visualProfile.ClientWidth != window.ClientScreenRect.Width || visualProfile.ClientHeight != window.ClientScreenRect.Height
+                    || visualProfile.Dpi != window.Dpi || visualProfile.CaptureModeActive != window.ActiveCaptureMode
+                    || visualProfile.CaptureFrameBackend != window.ActiveFrameBackend)
+                {
+                    visualProfile = RuntimeVisualProfile.Create(options.ProcessName, options.VisualProfileId,
+                        options.VisualQualityLabel, options.VisualProfileClient, options.CaptureMode, window);
+                    visualProfile.ProfileRoutingDecision = options.ProfileRouting.ToString().ToLowerInvariant();
+                    runtimeState.VisualProfileId = visualProfile.ProfileId;
+                    visualProfile.Save(outputDir);
+                    scanLog.WriteEvent("VISUAL_PROFILE_RECALIBRATED", $"geometry={visualProfile.GeometryKey}, capture={window.ActiveCaptureMode}");
+                }
                 var transformClass = VisualProbeEvaluator.TransformClassName(preflight.Anchor.TransformClass);
                 sessionDiagnostics = new ScanSessionDiagnostics
                 {
@@ -303,24 +339,83 @@ public sealed partial class ScanController
                     warehousePolicy,
                     inventoryRecognizer,
                     scanLog);
-                window.ConfigureInputGuard(contextGuard.EnsureHealthy);
-                window.LeftClick(window.ToScreenPoint(profile.Point("driveDiscTab")));
+                runtimeState.QualityRecognizer = inventoryRecognizer;
+                window.ConfigureInputGuard(contextGuard.EnsureHealthy, contextGuard.Invalidate);
+                if (preflight.InventoryCount != 0)
+                    window.LeftClick(window.ToScreenPoint(profile.Point("driveDiscTab")));
                 await Task.Delay(profile.ClickDelayMs, linked.Token);
-                await ResetListToTopAsync(window, profile, progress, counters, scanLog, linked.Token, runtimeState.Anchor.Verify, preflight.InventoryCount);
-                if (runtimeState.Anchor.Verify && rowAdvanceMode == RowAdvanceMode.WheelVerified
-                    && traversalMode == ScanTraversalMode.OverlapSignaturePage)
+                var verified = runtimeState.Anchor.Verify && rowAdvanceMode == RowAdvanceMode.WheelVerified
+                    && traversalMode == ScanTraversalMode.OverlapSignaturePage;
+                int? count = preflight.InventoryCount is int header
+                    ? (header == 0 ? 0 : Math.Max(1, header + options.DebugInventoryCountDelta)) : null;
+                var inventory = counters.Inventory = new InventoryCountState(preflight.InventoryCount, count);
+                if (options.DebugInventoryCountDelta != 0)
+                    scanLog.WriteEvent("DEBUG_INVENTORY_COUNT_DELTA", $"delta={options.DebugInventoryCountDelta}, actual={preflight.InventoryCount}");
+                var capacity = profile.VisibleRows * profile.VisibleColumns;
+                if (verified && count == 0)
+                {
+                    inventory.ConfirmEmpty();
+                    counters.TraversalComplete = true;
+                    scanLog.Write("Traversal: overlap-signature-page. inventoryCount=0, totalRows=0");
+                    scanLog.WriteEvent("INVENTORY_END_OBSERVED", "totalRows=0, lastRowColumns=0, count=0");
+                    scanLog.Write("End: overlap-signature-page completed. visited=0, expectedInventory=0, queued=0, completed=0, failed=0.");
+                }
+                else if (verified)
+                {
                     runtimeState.Positions = new VerifiedInventoryTraversal(profile.VisibleColumns);
-                Report(progress, counters, "已定位到驱动盘列表顶部。");
+                    runtimeState.Continuity = new ViewportContinuity(window, profile, scanLog, count);
+                    // Never skip reset on the strength of a small OCR number alone.
+                    var shortPage = await TryCountSingleViewportAsync(window, profile, scanLog, linked.Token);
+                    if (shortPage.HasValue)
+                        inventory.ConfirmSingle(shortPage, false, capacity, verifiedTop: true, verifiedBottom: true);
+                }
+                if (inventory.Confirmed != 0)
+                    await ResetListToTopAsync(window, profile, progress, counters, scanLog, linked.Token,
+                        runtimeState.Anchor.Verify, verified ? inventory.Confirmed : count, runtimeState.Continuity);
+                if (verified && !inventory.Confirmed.HasValue && !CaptureScrollbarThumbProbe(window, profile).Found)
+                {
+                    var shortPage = await ReadVisiblePrefixAsync(window, profile, 1, scanLog, linked.Token);
+                    inventory.ConfirmSingle(shortPage, CaptureScrollbarThumbProbe(window, profile).Found,
+                        capacity, verifiedTop: true);
+                }
+                if (!inventory.Confirmed.HasValue && !count.HasValue && !options.DebugUnknownCount)
+                {
+                    var retry = await ReadInventoryCountConsensusAsync(window, preflight.MonitorPlan, inventoryRecognizer,
+                        warehousePolicy, scanLog, linked.Token);
+                    if (retry.InventoryCount is > 0) inventory.UpdateEstimate(retry.InventoryCount.Value);
+                    else if (!retry.PageStable) throw NavigationFailure("回顶后无法确认驱动盘仓库。");
+                }
+                count = inventory.Confirmed ?? inventory.Estimate;
+                Report(progress, counters, inventory.Confirmed == 0 ? "当前仓库中没有驱动盘。" : "已定位到驱动盘列表顶部。");
 
                 ocrWorkers = StartOcrWorkers(queue, ocrResults, outputDir, options, scanLog, ocrWorkerCount, ocrIntraOpThreads, counters, ocrDiagnostics, ocrShadowDataset, fastOcrShadow, fastOcrAssist, fastOcrAssistRecorder, shiftedVisualEnvironment);
-                resultConsumer = Task.Run(() => ConsumeOcrResults(ocrResults, results, counters, outputDir, progress, scanLog, duplicateGuard, options, linked));
-                if (options.DebugInventoryCountDelta > 0) scanLog.WriteEvent("DEBUG_INVENTORY_COUNT_DELTA", $"delta={options.DebugInventoryCountDelta}, actual={preflight.InventoryCount}");
-                await ProduceCapturesAsync(window, profile, queue, options, runtimeState, counters, progress, scanLog,
-                    preflight.InventoryCount + options.DebugInventoryCountDelta, traversalMode, linked.Token);
+                foreach (var worker in ocrWorkers)
+                {
+                    // A fatal worker failure must release a producer blocked on a full input queue.
+                    _ = worker.ContinueWith(_ => linked.Cancel(), CancellationToken.None,
+                        TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+                resultConsumer = Task.Run(() =>
+                {
+                    try
+                    {
+                        ConsumeOcrResults(ocrResults, results, counters, outputDir, progress, scanLog, duplicateGuard, options, linked);
+                    }
+                    catch
+                    {
+                        // Unblock the bounded producers if a sink (log, disk, progress) fails.
+                        linked.Cancel();
+                        foreach (var _ in ocrResults.GetConsumingEnumerable()) { }
+                        throw;
+                    }
+                });
+                if (inventory.Confirmed != 0)
+                    await ProduceCapturesAsync(window, profile, queue, options, runtimeState, counters, progress, scanLog,
+                        count, traversalMode, linked.Token);
                 captureCompleted = true;
                 Report(progress, counters, "截图采集完成，后台 OCR 正在收尾。");
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (linked.IsCancellationRequested)
             {
                 scanLog.Write("Scan canceled.");
                 Report(progress, counters, "扫描已停止。");
@@ -339,82 +434,126 @@ public sealed partial class ScanController
             finally
             {
                 queue.CompleteAdding();
-                var earlyStopDisposition = ScanEarlyStopPolicy.Resolve(
-                    captureCompleted,
-                    pendingException is not null,
-                    cancellationToken.IsCancellationRequested,
-                    !string.IsNullOrWhiteSpace(Volatile.Read(ref counters.StopReason)));
-                if (earlyStopDisposition == ScanEarlyStopDisposition.DrainQueuedOcr)
+                try
                 {
-                    drainingQueuedOcrAfterFailure = true;
-                    var backlog = Math.Max(0, Volatile.Read(ref counters.Queued) - Volatile.Read(ref counters.Completed) - Volatile.Read(ref counters.Failed));
-                    scanLog.WriteEvent(
-                        "OCR_DRAIN_START",
-                        $"reason=capture_failure, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}, backlog={backlog}");
-                }
-                else if (earlyStopDisposition == ScanEarlyStopDisposition.DiscardQueuedOcr)
-                {
-                    Interlocked.CompareExchange(ref counters.StopAfterIndex, Math.Max(1, Volatile.Read(ref counters.Queued)), 0);
-                    var discarded = DisposeQueuedCaptures(queue);
-                    if (discarded > 0)
+                    scanLog.WriteEvent("CAPTURE_QUEUE_CLOSED", $"complete={captureCompleted}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}");
+                    var earlyStopDisposition = ScanEarlyStopPolicy.Resolve(
+                        captureCompleted,
+                        pendingException is not null,
+                        cancellationToken.IsCancellationRequested,
+                        !string.IsNullOrWhiteSpace(Volatile.Read(ref counters.StopReason)));
+                    if (earlyStopDisposition == ScanEarlyStopDisposition.DrainQueuedOcr)
                     {
-                        scanLog.Write($"Discarded {discarded} queued captures after early stop.");
+                        drainingQueuedOcrAfterFailure = true;
+                        var backlog = CurrentOcrBacklog(counters);
+                        scanLog.WriteEvent(
+                            "OCR_DRAIN_START",
+                            $"reason=capture_failure, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}, backlog={backlog}");
                     }
+                    else if (earlyStopDisposition == ScanEarlyStopDisposition.DiscardQueuedOcr)
+                    {
+                        // A worker failure cancels the producer, but the ordered
+                        // consumer must still flush the results it already owns.
+                        if (cancellationToken.IsCancellationRequested)
+                            Interlocked.CompareExchange(ref counters.StopAfterIndex, Math.Max(1, Volatile.Read(ref counters.Queued)), 0);
+                        var discarded = DisposeQueuedCaptures(queue);
+                        if (discarded > 0)
+                        {
+                            scanLog.Write($"Discarded {discarded} queued captures after early stop.");
+                        }
 
-                    linked.Cancel();
+                        linked.Cancel();
+                    }
+                }
+                finally
+                {
+                    // Even a throwing progress callback or a failed log write
+                    // must not strand a worker or dispose its queues underneath it.
+                    ocrException = await DrainOcrAsync(ocrWorkers, resultConsumer, queue, ocrResults, counters, scanLog);
                 }
             }
 
-            try
-            {
-                await Task.WhenAll(ocrWorkers);
-            }
-            catch (Exception ex)
-            {
-                ocrException = ex;
-                scanLog.Write("OCR worker failed:");
-                scanLog.Write(ex.ToString());
-            }
-            finally
-            {
-                ocrResults.CompleteAdding();
-            }
-
-            await resultConsumer;
             if (drainingQueuedOcrAfterFailure)
             {
-                var remaining = Math.Max(0, Volatile.Read(ref counters.Queued) - Volatile.Read(ref counters.Completed) - Volatile.Read(ref counters.Failed));
+                var remaining = CurrentOcrBacklog(counters);
                 scanLog.WriteEvent(
                     "OCR_DRAIN_DONE",
                     $"queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}, remaining={remaining}, discarded=0");
+            }
+
+            scanLog.WriteEvent("VERIFICATION_COST",
+                $"gridChecks={runtimeState.GridChecks}, reused={runtimeState.GridCrops}, gridMs={runtimeState.GridTime.TotalMilliseconds:F2}, qualityReads={runtimeState.QualityReads}, qualityOcrMs={runtimeState.QualityTime.TotalMilliseconds:F2}");
+            if (options.CaptureMode == CaptureMode.Dxgi || window.DxgiCachedFrameCount > 0 || window.DxgiStallCount > 0)
+            {
+                scanLog.WriteEvent(
+                    "CAPTURE_DXGI_STATS",
+                    $"active={window.ActiveCaptureMode}, dxgi_cached_frame_count={window.DxgiCachedFrameCount}, dxgi_stall_count={window.DxgiStallCount}");
             }
 
             linked.Cancel();
         }
         catch (Exception ex)
         {
-            pendingException ??= ex;
+            if (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                pendingException ??= ex;
             scanLog.Write("Scan session failed before terminal export:");
             scanLog.Write(ex.ToString());
         }
         finally
         {
             fastOcrAssistRecorder?.Dispose();
-            await resourceMonitor.StopAsync();
         }
 
         var ordered = results.OrderBy(x => x.Index).ToList();
-        var terminationCode = Volatile.Read(ref counters.StopReason) ?? "";
-        var partial = pendingException is not null
-            || ocrException is not null
-            || cancellationToken.IsCancellationRequested
-            || counters.Failed > 0
-            || !string.IsNullOrWhiteSpace(terminationCode);
+        var failureCode = pendingException is IScannerFailureException scannerError ? scannerError.Code
+            : pendingException is not null ? "scan_failed" : ocrException is not null ? "ocr_worker_failed" : null;
+        // Choose the owner before the first irreversible export operation.
+        var canceled = claimTerminal?.Invoke() == false || cancellationToken.IsCancellationRequested;
+        var outcome = ScanOutcome.Decide(failureCode ?? counters.StopReason, canceled,
+            captureCompleted, counters.TraversalComplete, counters.Queued, counters.Completed, counters.Failed,
+            options.MaxItems, counters.StopAfterIndex, options.StopAtNonLevel15,
+            coverageVerified: counters.Inventory.Confirmed == counters.Visited
+                && counters.Visited == counters.Queued + counters.Filtered);
+        var terminationCode = outcome.Code;
+        var partial = outcome.Partial;
         var exportFile = Path.Combine(outputDir, partial ? "export.partial.json" : "export.json");
-        await File.WriteAllTextAsync(exportFile, JsonSerializer.Serialize(ordered, JsonDefaults.Write), CancellationToken.None);
+        scanLog.WriteEvent("EXPORT_START", $"items={ordered.Count}, partial={partial}");
+        try
+        {
+            ScanCheckpoint.SaveAtomic(exportFile, ordered);
+        }
+        catch (Exception ex)
+        {
+            scanLog.WriteEvent("EXPORT_FAILED", $"items={ordered.Count}, error={ex.GetType().Name}");
+            throw new ScanSessionDiagnosticException(new ScannerFailureException("export_failed",
+                "保存失败", "无法写入导出文件。", "请检查磁盘空间和目录权限，尝试从扫描记录恢复。", innerException: ex),
+                sessionDiagnostics, new ScanTerminalSnapshot(outputDir, "", 0, counters.Visited, counters.Queued,
+                    counters.Completed, counters.Failed, true, "export_failed", counters.TraversalComplete));
+        }
+        // Include the export in resource sampling while keeping the terminal event last.
+        await resourceMonitor.StopAsync();
         scanLog.WriteEvent(
             "SCAN_TERMINAL",
             $"visited={counters.Visited}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}, partial={partial}, terminationCode={terminationCode}, exportFile={Path.GetFileName(exportFile)}");
+        try
+        {
+            var summary = new
+            {
+                status = outcome.Status, terminationCode, partial, outcome.TaskComplete, outcome.TraversalComplete, outcome.InventoryComplete,
+                initialCount = counters.Inventory.Initial, estimatedCount = counters.Inventory.Estimate,
+                confirmedCount = counters.Inventory.Confirmed, countCorrected = counters.Inventory.Corrected,
+                counters.Visited, counters.Filtered, counters.Queued, counters.Completed, counters.Failed,
+                counters.Missing, counters.Retries, counters.Recovered, counters.StopAfterIndex,
+                uncommitted = Math.Max(0, counters.Queued - counters.Completed - counters.Failed - counters.Missing),
+                exportFile = Path.GetFileName(exportFile), items = ordered.Count,
+                elapsedMs = sessionClock.ElapsedMilliseconds
+            };
+            File.WriteAllText(Path.Combine(outputDir, "scan-summary.json"), JsonSerializer.Serialize(summary, JsonDefaults.Write));
+        }
+        catch (Exception error) when (ScanCheckpoint.StorageError(error))
+        {
+            scanLog.WriteEvent("SUMMARY_WRITE_FAILED", $"error={error.GetType().Name}");
+        }
         var terminalSnapshot = new ScanTerminalSnapshot(
             outputDir,
             exportFile,
@@ -424,16 +563,16 @@ public sealed partial class ScanController
             counters.Completed,
             counters.Failed,
             partial,
-            terminationCode);
+            terminationCode, counters.TraversalComplete);
 
-        if (pendingException is not null)
+        if (pendingException is not null && !canceled)
         {
             pendingException = new ScanSessionDiagnosticException(pendingException, sessionDiagnostics, terminalSnapshot);
 
             ExceptionDispatchInfo.Capture(pendingException).Throw();
         }
 
-        if (ocrException is not null)
+        if (ocrException is not null && !canceled)
         {
             throw new ScanSessionDiagnosticException(new ScannerFailureException(
                 "ocr_worker_failed",
@@ -443,9 +582,10 @@ public sealed partial class ScanController
                 innerException: ocrException), sessionDiagnostics, terminalSnapshot);
         }
 
-        Report(progress, counters, $"完成：输出 {ordered.Count} 条，失败 {counters.Failed} 条。");
+        Report(progress, counters, outcome.Message(ordered.Count, counters.Failed));
         return new ScanSessionResult
         {
+            Outcome = outcome,
             OutputDirectory = outputDir,
             ExportFile = exportFile,
             Items = ordered,
@@ -464,6 +604,7 @@ public sealed partial class ScanController
         int runs,
         CancellationToken token)
     {
+        using var inputReservation = ReserveInput();
         runs = Math.Clamp(runs, 1, 100);
         var profile = _profiles.ResolveRequired(options.ProfileName);
         var outputDir = AppPaths.CreateScanDirectory();
@@ -474,6 +615,7 @@ public sealed partial class ScanController
             window.BringToFront();
         }
 
+        await window.CalibrateAsync(token);
         window.ConfigureCaptureMode(options.CaptureMode, scanLog.Write);
         using var inventoryRecognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, 1);
         var progress = new Progress<ScanProgress>(_ => { });
@@ -494,7 +636,7 @@ public sealed partial class ScanController
             warehousePolicy,
             inventoryRecognizer,
             scanLog);
-        window.ConfigureInputGuard(contextGuard.EnsureHealthy);
+        window.ConfigureInputGuard(contextGuard.EnsureHealthy, contextGuard.Invalidate);
         window.LeftClick(window.ToScreenPoint(profile.Point("driveDiscTab")));
         await Task.Delay(profile.ClickDelayMs, token);
 
@@ -589,7 +731,31 @@ public sealed partial class ScanController
         return probeResult;
     }
 
-    private static async Task<VisualPreflightResult> PrepareBackpackAsync(
+    private async Task<VisualPreflightResult> PrepareBackpackAsync(
+        GameWindow window, ScanProfile profile, PaddleOcrRecognizer inventoryRecognizer,
+        string visualProfileId, IProgress<ScanProgress> progress, Counters counters, ScanLog scanLog, CancellationToken token,
+        bool allowUnknown = false, bool maskCount = false)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            if (window.IsForeground && window.GeometryMatches)
+            {
+                var result = await ObserveWarehouseAsync(window, profile, inventoryRecognizer, visualProfileId,
+                    progress, counters, scanLog, token, allowUnknown, maskCount);
+                if (result is { } ready && window.IsForeground && window.GeometryMatches) return ready;
+            }
+            if (attempt >= 2) throw new ScannerFailureException("warehouse_context_lost", "游戏窗口不稳定",
+                "未能确认游戏窗口位置。", "请切回游戏并保持窗口位置不变。");
+            var previous = window.ClientScreenRect;
+            await window.CalibrateAsync(token);
+            var rebuild = GameWindow.NeedsCaptureRebuild(previous, window.ClientScreenRect, window.ActiveCaptureMode);
+            if (rebuild) window.ConfigureCaptureMode(CaptureMode.Dxgi, scanLog.Write);
+            scanLog.WriteEvent("WINDOW_RECALIBRATED",
+                $"client={window.ClientScreenRect}, dpi={window.Dpi}, rebuilt={rebuild}, capture={window.ActiveCaptureMode}");
+        }
+    }
+
+    private async Task<VisualPreflightResult?> ObserveWarehouseAsync(
         GameWindow window,
         ScanProfile profile,
         PaddleOcrRecognizer inventoryRecognizer,
@@ -597,7 +763,7 @@ public sealed partial class ScanController
         IProgress<ScanProgress> progress,
         Counters counters,
         ScanLog scanLog,
-        CancellationToken token)
+        CancellationToken token, bool allowUnknown, bool maskCount)
     {
         Report(progress, counters, "等待背包驱动盘界面。");
         var visualOptions = profile.VisualProbes ?? new VisualProbeOptions();
@@ -630,7 +796,8 @@ public sealed partial class ScanController
             "listGridRect",
             BuildListGridFallback(window, profile, Math.Max(1, profile.VisibleRows), Math.Max(1, profile.VisibleColumns)));
         var detailPanelRect = window.ToScreenRectangle(profile.Rectangle("detailPanel"));
-        var probeBounds = Rectangle.Union(Rectangle.Union(headerRect, listGridRect), detailPanelRect);
+        var headerSearch = Rectangle.Inflate(headerRect, headerRect.Width / 16, headerRect.Height / 3);
+        var probeBounds = Rectangle.Union(Rectangle.Union(headerSearch, listGridRect), detailPanelRect);
         probeBounds = Rectangle.Intersect(window.ClientScreenRect, probeBounds);
         var driveDiscOffset = window.ToScreenPoint(profile.Point("driveDiscOffset"));
         var driveDiscStepNormalized = profile.Point("driveDiscStep");
@@ -638,7 +805,10 @@ public sealed partial class ScanController
         var requiredStableFrames = Math.Max(1, warehousePolicy.RequiredStableFrames);
         var poll = TimeSpan.FromMilliseconds(Math.Clamp(warehousePolicy.PollMilliseconds, 100, 1000));
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Max(1, profile.WaitForBackpackSeconds));
+        var recovery = BuildRecovery(window, profile, probeBounds);
+        var generation = window.CaptureGeneration;
         var gate = new VisualPreflightGate(requiredStableFrames);
+        var emptyFrames = 0;
         var lastHealth = new CaptureHealthResult(false, 0, 0, 0, 100, 0, 0);
         var lastHeader = new WarehouseHeaderProbeResult(false, 0, 4, 0, null, null, false, string.Empty);
         var lastStructure = new WarehouseStructureProbeResult(0, 0, 0, 0, 0, 0, 0);
@@ -646,7 +816,9 @@ public sealed partial class ScanController
         while (DateTime.UtcNow < deadline)
         {
             token.ThrowIfCancellationRequested();
+            if (!window.IsForeground || !window.GeometryMatches) return null;
             using var frame = window.Capture(probeBounds);
+            if (generation != window.CaptureGeneration) return null;
             lastHealth = WarehousePreflightEvaluator.EvaluateCaptureHealth(frame);
             var localHeaderRect = ToLocalRectangle(headerRect, probeBounds, frame.Size);
             var localListGridRect = ToLocalRectangle(listGridRect, probeBounds, frame.Size);
@@ -662,9 +834,32 @@ public sealed partial class ScanController
                     new Point(driveDiscOffset.X - probeBounds.Left, driveDiscOffset.Y - probeBounds.Top),
                     driveDiscStep)
                 : new WarehouseStructureProbeResult(0, 0, 0, 0, 0, 0, 0);
+            var emptyCandidate = allowUnknown && !maskCount && lastHealth.Passed && lastHeader.HeaderDetected
+                && lastHeader.TitleEditDistance == 0 && lastHeader.InventoryCount == 0
+                && lastHeader.Confidence >= warehousePolicy.ExactTitleMinimumConfidence;
+            if (emptyCandidate)
+            {
+                using var emptyGrid = frame.Clone(localListGridRect, frame.PixelFormat);
+                emptyCandidate = ReadVisiblePrefix(emptyGrid, window.ClientScreenRect, listGridRect, profile, 1) == 0
+                    && !CaptureScrollbarThumbProbe(window, profile).Found;
+                if (emptyCandidate && ++emptyFrames >= 3 && generation == window.CaptureGeneration)
+                {
+                    scanLog.WriteEvent("EMPTY_GRID_CONFIRMED", $"samples={emptyFrames}");
+                    return new VisualPreflightResult(new ChromaticProbeResult(false, 0, 0, 0, 0, 0, 0, 0, 0,
+                        Color.Empty, VisualTransformClass.Unknown, 0, 0), true, lastHeader.HeaderScore,
+                        lastStructure.GridStructureScore, lastStructure.LayoutScore, 0, lastHeader.InventoryCapacity,
+                        emptyFrames, CreateWarehouseMonitorPlan(window, profile));
+                }
+                if (emptyCandidate) { await Task.Delay(poll, token); continue; }
+            }
+            emptyFrames = 0;
             var gridPassed = lastStructure.GridStructureScore >= warehousePolicy.GridMinimumScore;
             var layoutPassed = lastStructure.LayoutScore >= warehousePolicy.LayoutMinimumScore;
-            var accepted = gate.Observe(lastHealth.Passed, lastHeader.HeaderDetected, gridPassed, layoutPassed);
+            var pageConfirmed = lastHealth.Passed && recovery.CheckPage(frame, localHeaderRect, ref lastHeader,
+                lastStructure, warehousePolicy, inventoryRecognizer, scanLog.Write);
+            var accepted = gate.Observe(lastHealth.Passed, pageConfirmed, gridPassed, layoutPassed);
+            if (pageConfirmed && !lastHeader.HeaderDetected)
+                scanLog.WriteEvent("WAREHOUSE_DETAIL_CONFIRMED", "source=disc_name_slot_level_main_stat");
             scanLog.WriteEvent(
                 "VISUAL_PREFLIGHT",
                 $"captureHealthy={lastHealth.Passed}, captureScore={lastHealth.Score}, meanLuma={lastHealth.MeanLuminance}, lumaStdDev={lastHealth.LuminanceStandardDeviation}, darkPct={lastHealth.DarkPixelPercent}, brightPct={lastHealth.BrightPixelPercent}, edgeDensityPermille={lastHealth.EdgeDensityPermille}, headerDetected={lastHeader.HeaderDetected}, headerScore={lastHeader.HeaderScore}, titleEditDistance={lastHeader.TitleEditDistance}, headerConfidence={lastHeader.Confidence:F3}, normalizedRetry={lastHeader.UsedNormalizedImage}, inventoryCountDetected={lastHeader.InventoryCountDetected}, gridCells={lastStructure.RecognizedGridCells}/6, gridStructureScore={lastStructure.GridStructureScore}, gridEdgeDensityPermille={lastStructure.GridEdgeDensityPermille}, layoutScore={lastStructure.LayoutScore}, layoutEdgeDensityPermille={lastStructure.LayoutEdgeDensityPermille}, verticalLineScore={lastStructure.VerticalLineScore}, horizontalLineScore={lastStructure.HorizontalLineScore}, stableFrames={gate.StableFrames}/{requiredStableFrames}, capture={window.ActiveCaptureMode}");
@@ -672,14 +867,22 @@ public sealed partial class ScanController
             if (accepted)
             {
                 scanLog.Write($"Warehouse page confirmed without input. headerScore={lastHeader.HeaderScore}, gridStructureScore={lastStructure.GridStructureScore}, layoutScore={lastStructure.LayoutScore}.");
+                var monitorPlan = CreateWarehouseMonitorPlan(window, profile);
                 var consensus = await ReadInventoryCountConsensusAsync(
                     window,
-                    profile,
+                    monitorPlan,
                     inventoryRecognizer,
                     warehousePolicy,
                     scanLog,
-                    token);
-                if (!consensus.InventoryCount.HasValue)
+                    token, maskCount);
+                if (!window.IsForeground || !window.GeometryMatches || generation != window.CaptureGeneration) return null;
+                if (consensus.InventoryCount == 0)
+                {
+                    if (!allowUnknown) throw InventoryCountOcrFailure("无法核实仓库数量。");
+                    // Do not infer an empty inventory from a zero OCR vote alone.
+                    consensus = consensus with { InventoryCount = null, PageStable = true };
+                }
+                if (!consensus.InventoryCount.HasValue && (!allowUnknown || !consensus.PageStable))
                 {
                     throw InventoryCountOcrFailure(
                         "已确认驱动盘仓库，但仓库数量未能在独立画面中形成一致结果；本次没有继续点击或滚动。",
@@ -706,7 +909,12 @@ public sealed partial class ScanController
                             visualProfileId));
                 }
 
-                var monitorPlan = CreateWarehouseMonitorPlan(window, profile);
+                if (!consensus.InventoryCount.HasValue)
+                {
+                    scanLog.WriteEvent("INVENTORY_COUNT_UNKNOWN", $"verifiedPage=True, simulated={maskCount}");
+                    Report(progress, counters, "暂时读不到总数，将逐行扫描并核对列表末尾。");
+                }
+
                 var backpackPolicy = visualOptions.BackpackReady ?? new ChromaticProbePolicy();
                 var center = window.ToScreenPoint(profile.Point("dismantleButton"));
                 var radiusX = Math.Max(4, (int)Math.Round(backpackPolicy.Radius * window.ClientScreenRect.Width / (double)profile.StandardScreen[0]));
@@ -765,7 +973,7 @@ public sealed partial class ScanController
         ScanLog scanLog,
         CancellationToken token,
         bool verifyAnchorStart = false,
-        int? inventoryCount = null)
+        int? inventoryCount = null, ViewportContinuity? continuity = null)
     {
         Report(progress, counters, "正在将驱动盘列表拉到最上方。");
         if (verifyAnchorStart && inventoryCount is > 0 && inventoryCount <= profile.VisibleRows * profile.VisibleColumns)
@@ -832,7 +1040,46 @@ public sealed partial class ScanController
             }
         }
 
+        // A deep inventory may take hundreds of wheel inputs. Require the same
+        // physical thumb twice before attempting a single coarse drag. The normal
+        // reset and anchor verification still decide whether we reached the top.
+        if (verifyAnchorStart && (!inventoryCount.HasValue || inventoryCount > profile.VisibleRows * profile.VisibleColumns))
+        {
+            var first = CaptureScrollbarThumbProbe(window, profile);
+            var generation = window.CaptureGeneration;
+            if (first.Found && first.StartY > scrollTop.Y + (scrollBottom.Y - scrollTop.Y) / 3)
+            {
+                await Task.Delay(80, token);
+                var thumb = CaptureScrollbarThumbProbe(window, profile);
+                if (generation == window.CaptureGeneration && thumb.Found && Math.Abs(first.CenterX - thumb.CenterX) <= 1
+                    && ScrollRecovery.CanDrag(thumb.StartY, thumb.EndY, scrollTop.Y, scrollBottom.Y, first.StartY, first.EndY))
+                {
+                    var target = ScrollbarTopResetPlanner.GetTopCenterY(scrollTop.Y, scrollBottom.Y, thumb.StartY, thumb.EndY);
+                    window.LeftDrag(new Point(thumb.CenterX, thumb.CenterY), new Point(thumb.CenterX, target), 280, pickupMs: 70);
+                    await Task.Delay(250, token);
+                    var after = CaptureScrollbarThumbProbe(window, profile);
+                    scanLog.WriteEvent("RESET_TOP_COARSE_DRAG", $"before={thumb.StartY}, after={after.StartY}, moved={after.Found && after.StartY < thumb.StartY}");
+                    if (after.Found && after.StartY >= thumb.StartY && generation == window.CaptureGeneration)
+                    {
+                        await Task.Delay(100, token);
+                        var check = CaptureScrollbarThumbProbe(window, profile);
+                        if (check.Found && generation == window.CaptureGeneration && Math.Abs(check.CenterX - thumb.CenterX) <= 1
+                            && ScrollRecovery.CanDrag(check.StartY, check.EndY, scrollTop.Y, scrollBottom.Y, thumb.StartY, thumb.EndY))
+                        {
+                            // Some clients ignore the first grab. Click the track above the thumb once.
+                            window.LeftClick(scrollTop, durationMs: 65);
+                            await Task.Delay(300, token);
+                            after = CaptureScrollbarThumbProbe(window, profile);
+                            scanLog.WriteEvent("RESET_TOP_TRACK_FALLBACK", $"before={check.StartY}, after={after.StartY}, found={after.Found}");
+                        }
+                    }
+                }
+            }
+        }
         ScrollTopResetResult result = default;
+        var resetEpoch = window.CaptureGeneration;
+        var lastResetThumbSequence = -1L;
+        var lastResetThumbFresh = true;
         for (; resetAttempt <= (verifyAnchorStart ? 2 : 1); resetAttempt++)
         {
             window.MoveCursor(wheelPoint);
@@ -847,6 +1094,19 @@ public sealed partial class ScanController
                 () =>
                 {
                     lastResetThumb = CaptureScrollbarThumbProbe(window, profile);
+                    if (resetEpoch != window.CaptureGeneration)
+                    {
+                        resetEpoch = window.CaptureGeneration;
+                        lastResetThumbSequence = -1;
+                        lastResetThumbFresh = false;
+                        return Color.Empty;
+                    }
+                    lastResetThumbFresh = FrameFreshness.IsDistinctNewFrame(lastResetThumb.IsNewFrame, lastResetThumb.FrameSequence, lastResetThumbSequence);
+                    if (lastResetThumbFresh)
+                    {
+                        lastResetThumbSequence = lastResetThumb.FrameSequence;
+                    }
+
                     return window.GetPixel(scrollTop);
                 },
                 () => window.MouseWheel(120),
@@ -882,8 +1142,9 @@ public sealed partial class ScanController
                         scrollTop.Y,
                         scrollBottom.Y,
                         lastResetThumb.StartY,
-                        lastResetThumb.EndY));
-            if (result.Confirmed && verifyAnchorStart && !await ConfirmTopWithSelectionAnchorAsync(window, profile, scanLog, token))
+                        lastResetThumb.EndY),
+                isLastSampleFresh: () => lastResetThumbFresh);
+            if (result.Confirmed && verifyAnchorStart && !await ConfirmTopWithSelectionAnchorAsync(window, profile, scanLog, token, continuity))
                 result = result with { Confirmed = false };
             if (result.Confirmed) break;
         }
@@ -922,17 +1183,13 @@ public sealed partial class ScanController
         ScanTraversalMode traversalMode,
         CancellationToken token)
     {
-        if (traversalMode == ScanTraversalMode.OverlapSignaturePage && inventoryCount is > 0)
-        {
-            await ProduceCapturesOverlapSignaturePageAsync(window, profile, queue, options, runtimeState, counters, progress, scanLog, inventoryCount.Value, token);
-            return;
-        }
-
         if (traversalMode == ScanTraversalMode.OverlapSignaturePage)
         {
-            scanLog.Write("OverlapSignaturePage requires an inventory count. Inventory count OCR failed; refusing to fall back to LegacyThirdRow.");
-            Report(progress, counters, "仓库数量 OCR 失败，重叠签名扫描无法计算总行数。");
-            throw InventoryCountOcrFailure("仓库数量 OCR 失败，重叠签名扫描无法计算总行数。请确认数量区域可见后重试。");
+            if (inventoryCount is null && (runtimeState.Positions is null || !runtimeState.Anchor.Verify))
+                throw InventoryCountOcrFailure("未识别到数量，无法在当前模式确认列表末尾。");
+            await ProduceCapturesOverlapSignaturePageAsync(window, profile, queue, options, runtimeState,
+                counters, progress, scanLog, inventoryCount, token);
+            return;
         }
 
         if (traversalMode == ScanTraversalMode.SafeBandViewport && inventoryCount is > 0)
@@ -962,6 +1219,7 @@ public sealed partial class ScanController
         }
 
         await ProduceCapturesLegacyThirdRowAsync(window, profile, queue, options, runtimeState, counters, progress, scanLog, inventoryCount, token);
+        counters.TraversalComplete = counters.CoversCount(inventoryCount);
     }
 
     private static async Task ProduceCapturesOverlapSignaturePageAsync(
@@ -973,15 +1231,23 @@ public sealed partial class ScanController
         Counters counters,
         IProgress<ScanProgress> progress,
         ScanLog scanLog,
-        int inventoryCount,
+        int? inventoryCount,
         CancellationToken token)
     {
         var offset = profile.Point("driveDiscOffset");
         var step = profile.Point("driveDiscStep");
         var columns = Math.Max(1, profile.VisibleColumns);
         const int visibleRows = 4;
-        var totalRows = Math.Max(1, (int)Math.Ceiling(inventoryCount / (double)columns));
-        var lastRowColumns = inventoryCount % columns == 0 ? columns : inventoryCount % columns;
+        var inventory = counters.Inventory;
+        var verifyEnd = runtimeState.Positions is not null;
+        var singlePage = verifyEnd && inventory.Confirmed.HasValue;
+        // Until bottom is proven, scan the safe rows only. In particular, never click row 4
+        // just because the header predicted it would be the last one.
+        var unknown = verifyEnd && !inventory.Confirmed.HasValue;
+        var limit = Math.Max(1, profile.VisualProbes.WarehousePreflight.MaximumInventoryCapacity);
+        var totalRows = unknown ? (limit + columns - 1) / columns + 1
+            : Math.Max(1, (int)Math.Ceiling(inventoryCount!.Value / (double)columns));
+        var lastRowColumns = inventoryCount is int known && known % columns != 0 ? known % columns : columns;
         var maxVisibleTop = Math.Max(1, totalRows - visibleRows + 1);
         var panelRect = window.ToScreenRectangle(profile.Rectangle("detailPanel"));
         var panelChangeProbeRect = ProfileRectangleOrFallback(window, profile, "panelChangeProbeRect", panelRect);
@@ -989,7 +1255,6 @@ public sealed partial class ScanController
         var rowSignatureRects = BuildVisualRowSignatureRects(listGridRect, visibleRows);
         var rois = BuildRois(window, profile, panelRect);
         var statOffset = window.ToScreenPoint(profile.Point("statBackgroundOffset"), clientToScreen: false);
-        var statRowBackground = profile.Color("statRowBackground");
         var scannedLogicalRows = new HashSet<int>();
         var pendingRowStartColumns = new Dictionary<int, int>();
         var deferredRowCounts = new Dictionary<int, int>();
@@ -1000,26 +1265,51 @@ public sealed partial class ScanController
         {
             var logicalRow = top + 3;
             return ScanVisualRowAsync(window, profile, queue, options, runtimeState, counters, progress, scanLog,
-                offset, step, panelRect, rois, statOffset, statRowBackground, pass: logicalRow, row: 4,
+                offset, step, panelRect, rois, statOffset, pass: logicalRow, row: 4,
                 isBottom: true, maxColumns: columns, logicalRow: logicalRow, treatBlankAsEnd: true,
                 panelChangeProbeRect, token, enforceSafeBand: false, visibleTopLogicalRow: top,
                 maxVisibleTop: top, afterScroll: false, postScrollFirstCell: false);
         }
 
-        scanLog.Write($"Traversal: overlap-signature-page. inventoryCount={inventoryCount}, totalRows={totalRows}, visibleRows={visibleRows}, columns={columns}, lastRowColumns={lastRowColumns}, maxVisibleTop={maxVisibleTop}, listGrid={listGridRect}, panelProbe={panelChangeProbeRect}, scrollTickDelta={profile.ScrollTickDelta}.");
-        await WaitForListStableAsync(window, profile, listGridRect, scanLog, token);
+        void RecordEnd()
+        {
+            scanLog.WriteEvent("INVENTORY_END_OBSERVED",
+                $"totalRows={totalRows}, lastRowColumns={lastRowColumns}, count={inventory.Confirmed}, estimate={inventory.Estimate}, corrected={inventory.Corrected}");
+            if (inventory.Corrected)
+                Report(progress, counters, $"已核对仓库末尾，共 {inventory.Confirmed} 件。");
+        }
+        if (verifyEnd && !unknown) RecordEnd();
+        if (unknown) scanLog.Write($"Traversal: overlap-signature-page. inventoryCount={inventory.Estimate?.ToString() ?? "unknown"}, columns={columns}, end=verified_track_and_anchor");
+        else scanLog.Write($"Traversal: overlap-signature-page. inventoryCount={inventoryCount}, totalRows={totalRows}, visibleRows={visibleRows}, columns={columns}, lastRowColumns={lastRowColumns}, maxVisibleTop={maxVisibleTop}, listGrid={listGridRect}, panelProbe={panelChangeProbeRect}, scrollTickDelta={profile.ScrollTickDelta}.");
 
         var visibleTopLogicalRow = 1;
         var lastScrollChangedViewport = false;
+        RowVisualSignature[]? settledRows = null;
         var guardIterations = Math.Max(totalRows * 4, 16);
         for (var iteration = 1; scannedLogicalRows.Count < totalRows && iteration <= guardIterations; iteration++)
         {
             token.ThrowIfCancellationRequested();
-            await WaitForListStableAsync(window, profile, listGridRect, scanLog, token);
-            var currentRows = CaptureRowSignatures(window, rowSignatureRects);
+            if (ReachedItemLimit(options.MaxItems, counters.Queued)) return;
+            if (unknown && visibleTopLogicalRow >= maxVisibleTop)
+                throw NavigationFailure("已达到最大扫描范围，仍未确认列表末尾。");
+            var currentRows = settledRows ?? await WaitForListStableAsync(window, profile, listGridRect, scanLog, token, rowSignatureRects);
+            settledRows = null;
+            if (runtimeState.Continuity is { } continuity)
+            {
+                if (iteration == 1 && !unknown)
+                    continuity.Remember(1, currentRows, default, shortPage: true); // Short inventory with no scrollbar.
+                if (!await continuity.CheckAsync(visibleTopLogicalRow, currentRows, "entry", token))
+                {
+                    currentRows = CaptureRowSignatures(window, rowSignatureRects);
+                    if (!await continuity.CheckAsync(visibleTopLogicalRow, currentRows, "reentry", token))
+                        throw NavigationFailure("进入下一屏时画面反复变化。");
+                }
+            }
+            else window.SetResumeCheck(() => SameViewport(currentRows, CaptureRowSignatures(window, rowSignatureRects)));
             LogOverlapViewport(scanLog, iteration, visibleTopLogicalRow, maxVisibleTop, totalRows, currentRows);
 
             var scannedThisViewport = false;
+            var resumeHere = false;
             foreach (var candidate in BuildOverlapScanCandidates(visibleTopLogicalRow, maxVisibleTop, totalRows, visibleRows, scannedLogicalRows))
             {
                 token.ThrowIfCancellationRequested();
@@ -1031,7 +1321,9 @@ public sealed partial class ScanController
                     ? Math.Clamp(pendingStartColumn, 1, maxColumns)
                     : 1;
                 scanLog.WriteEvent("OVERLAP_ROW_CANDIDATE", $"iteration={iteration}, logicalRow={logicalRow}, visualRow={visualRow}, visibleTopLogicalRow={visibleTopLogicalRow}, state={viewportState}, rowHash={currentRows[Math.Clamp(visualRow - 1, 0, currentRows.Length - 1)].Hash:X16}, maxColumns={maxColumns}, startColumn={startColumn}");
-                Report(progress, counters, $"重叠签名扫描：逻辑行 {logicalRow}/{totalRows}，视觉第 {visualRow} 行，{viewportState}。");
+                Report(progress, counters, unknown ? (inventory.Estimate > counters.Visited
+                    ? $"正在扫描第 {logicalRow} 行，预计共 {inventory.Estimate} 件。" : $"正在扫描第 {logicalRow} 行。") :
+                    $"重叠签名扫描：逻辑行 {logicalRow}/{totalRows}，视觉第 {visualRow} 行，{viewportState}。");
 
                 var rowFingerprint = nativeEdgeClick && visualRow == 3
                     ? new RowDetailFingerprintBuilder()
@@ -1053,7 +1345,6 @@ public sealed partial class ScanController
                         panelRect,
                         rois,
                         statOffset,
-                        statRowBackground,
                         logicalRow,
                         visualRow,
                         isBottom: logicalRow == totalRows,
@@ -1079,6 +1370,9 @@ public sealed partial class ScanController
                     var resumeColumn = Math.Clamp(ex.Column, 1, maxColumns);
                     pendingRowStartColumns[logicalRow] = resumeColumn;
                     deferredRowCounts[logicalRow] = deferredRowCounts.GetValueOrDefault(logicalRow) + 1;
+                    // At the bottom the next viewport may never exist. Retry
+                    // once after revalidating this one, then allow normal deferral.
+                    resumeHere = unknown && deferredRowCounts[logicalRow] == 1;
                     scannedThisViewport = true;
                     lastScrollChangedViewport = false;
                     scanLog.WriteEvent("OVERLAP_ROW_DEFERRED_AFTER_PANEL_TIMEOUT", $"iteration={iteration}, logicalRow={logicalRow}, visualRow={visualRow}, resumeColumn={resumeColumn}, maxColumns={maxColumns}, deferCount={deferredRowCounts[logicalRow]}, visibleTopLogicalRow={visibleTopLogicalRow}, state={viewportState}, reason={ex.InnerException?.Message ?? ex.Message}, scannedRows={scannedLogicalRows.Count}/{totalRows}");
@@ -1086,16 +1380,13 @@ public sealed partial class ScanController
                 }
 
                 lastScrollChangedViewport = false;
-                if (rowResult == RowScanResult.Stop)
-                {
-                    return;
-                }
+                if (rowResult == RowScanResult.Stop) return;
 
                 scannedLogicalRows.Add(logicalRow);
                 pendingRowStartColumns.Remove(logicalRow);
                 deferredRowCounts.Remove(logicalRow);
                 scannedThisViewport = true;
-                scanLog.WriteEvent("OVERLAP_ROW_SCANNED", $"iteration={iteration}, logicalRow={logicalRow}, visualRow={visualRow}, scannedRows={scannedLogicalRows.Count}/{totalRows}");
+                scanLog.WriteEvent("OVERLAP_ROW_SCANNED", $"iteration={iteration}, logicalRow={logicalRow}, visualRow={visualRow}, scannedRows={scannedLogicalRows.Count}/{(unknown ? "?" : totalRows.ToString())}");
                 if (rowFingerprint is not null)
                 {
                     if (rowFingerprint.Count != maxColumns)
@@ -1108,6 +1399,7 @@ public sealed partial class ScanController
                 }
             }
 
+            if (resumeHere) continue;
             if (scannedLogicalRows.Count >= totalRows)
             {
                 break;
@@ -1131,7 +1423,7 @@ public sealed partial class ScanController
                     step,
                     visibleTopLogicalRow,
                     maxVisibleTop,
-                    inventoryCount,
+                    inventoryCount!.Value,
                     scannedLogicalRows.Count,
                     scanLog,
                     token);
@@ -1198,7 +1490,6 @@ public sealed partial class ScanController
                         panelRect,
                         rois,
                         statOffset,
-                        statRowBackground,
                         pass: fallbackLogicalRow,
                         row: 3,
                         isBottom: false,
@@ -1279,6 +1570,7 @@ public sealed partial class ScanController
                     scanLog.WriteEvent("EDGE_CLICK_STOP", $"iteration={iteration}, visibleTopLogicalRow={visibleTopLogicalRow}, targetPoint={edgeClick.TargetPoint}, movementDistance={edgeClick.MovementDistance}, stableFrames={edgeClick.StableFrames}, beforeListHash={edgeClick.BeforeListHash}, afterListHash={edgeClick.AfterListHash}, previousRowHash={previousMiddleRowHash}, currentRowHash={fallbackHash}, inventoryCount={inventoryCount}, scannedRows={scannedLogicalRows.Count}/{totalRows}, reason=observed_bottom_capture_failed, failureCode={failureCode}");
                     throw;
                 }
+                counters.TraversalComplete = counters.CoversCount(inventoryCount);
                 if ((options.MaxItems <= 0 || counters.Queued < options.MaxItems)
                     && counters.Visited != inventoryCount)
                 {
@@ -1292,7 +1584,7 @@ public sealed partial class ScanController
                 return;
             }
 
-            var scroll = await ScrollSafeBandOneRowWithRetryAsync(
+            var scroll = await ScrollVerifiedRowAsync(
                 window,
                 profile,
                 options.ScrollAcceptMode,
@@ -1300,14 +1592,55 @@ public sealed partial class ScanController
                 rowSignatureRects,
                 visibleTopLogicalRow,
                 maxVisibleTop,
-                allowTwoRows: false,
+                allowTwoRows: runtimeState.Anchor.Mode == SelectionAnchorMode.Verify
+                    && CanRecoverOverlap(scannedLogicalRows, visibleTopLogicalRow, maxVisibleTop, totalRows),
                 scanLog,
                 options.ScrollTickDelayOverrideMs,
                 token,
-                runtimeState.Anchor);
-            if (!scroll.Success && scroll.DiagnosticDetails?.ContainsKey("observedBottom") == true)
+                runtimeState.Anchor, observeEnd: unknown, extraSettleMs: runtimeState.Pacing.ChangeGraceMs,
+                continuity: runtimeState.Continuity);
+            if (scroll.AfterRows is { } released)
             {
+                if (runtimeState.Continuity is { } next)
+                {
+                    if (scroll.Proof == RowShiftProof.Bottom)
+                    {
+                        if (!await next.CheckAsync(visibleTopLogicalRow, released, "bottom", token, scroll.Thumb))
+                            released = CaptureRowSignatures(window, rowSignatureRects);
+                    }
+                    else next.Remember(visibleTopLogicalRow + scroll.RowsAdvanced, released, scroll.Thumb);
+                }
+                else window.SetResumeCheck(() => SameViewport(released, CaptureRowSignatures(window, rowSignatureRects)));
+                settledRows = await ConfirmHandoffAsync(window, profile, listGridRect, rowSignatureRects,
+                    released, scroll.ExpectedSelection, scanLog, token);
+            }
+            if (scroll.Proof == RowShiftProof.Bottom)
+            {
+                if (unknown)
+                {
+                    if (runtimeState.Continuity is null || settledRows is null)
+                        throw NavigationFailure("无法核对末行位置。");
+                    runtimeState.Continuity.BeginTailCheck(scroll.Thumb, window.ScrollRecovery.ObservedPitch(window.CaptureGeneration));
+                    var tail = await ReadVisiblePrefixAsync(window, profile, 4, scanLog, token, runtimeState.Continuity, visibleTopLogicalRow);
+                    if (!await runtimeState.Continuity.CheckAsync(visibleTopLogicalRow, null, "tail", token))
+                    {
+                        tail = await ReadVisiblePrefixAsync(window, profile, 4, scanLog, token, runtimeState.Continuity, visibleTopLogicalRow);
+                        if (!await runtimeState.Continuity.CheckAsync(visibleTopLogicalRow, null, "tail", token))
+                            throw NavigationFailure("末行位置反复变化，无法确认末行数量。");
+                    }
+                    if (!inventory.ConfirmTail(scannedLogicalRows, visibleTopLogicalRow, columns, counters.Visited, tail))
+                        throw NavigationFailure("无法确认已扫行或仓库末行，已保留本次结果。");
+                    totalRows = visibleTopLogicalRow + 3;
+                    maxVisibleTop = visibleTopLogicalRow;
+                    lastRowColumns = tail!.Value;
+                    inventoryCount = inventory.Confirmed;
+                    RecordEnd();
+                    unknown = false;
+                    lastScrollChangedViewport = false;
+                    continue;
+                }
                 await ScanObservedBottomRowAsync(visibleTopLogicalRow);
+                counters.TraversalComplete = counters.CoversCount(inventoryCount);
                 if (counters.Visited != inventoryCount)
                     Interlocked.CompareExchange(ref counters.StopReason, "inventory_count_mismatch_at_observed_bottom", null);
                 return;
@@ -1320,14 +1653,26 @@ public sealed partial class ScanController
 
             var signatureEvidence = scroll.Evidence;
             var rowsAdvanced = scroll.RowsAdvanced;
-            if (rowsAdvanced != 1)
+            if (rowsAdvanced == 2 && scroll.Proof == RowShiftProof.TwoRows
+                && CanRecoverOverlap(scannedLogicalRows, visibleTopLogicalRow, maxVisibleTop, totalRows)
+                && scroll.AfterRows is { } confirmedRows)
             {
-                throw NavigationFailure(
-                    $"重叠签名扫描收到无效滚动结论：rowsAdvanced={rowsAdvanced}。",
-                    scroll.DiagnosticDetails);
+                // The recovered shift also requires a delayed sample before updating coverage.
+                var generation = window.CaptureGeneration;
+                await Task.Delay(Math.Max(60, profile.LoadPollMs), token);
+                if (!SameViewport(confirmedRows, CaptureRowSignatures(window, rowSignatureRects))
+                    || generation != window.CaptureGeneration)
+                    throw NavigationFailure("滚动后列表位置再次变化，已保留已识别的驱动盘。");
+                runtimeState.Positions?.RecoverTwoRows(visibleTopLogicalRow);
+                scanLog.WriteEvent("OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED",
+                    $"fromTop={beforeTop}, toTop={beforeTop + 2}, firstPending={beforeTop + 3}, coveredThrough={beforeTop + 2}");
             }
+            else if (rowsAdvanced == 1)
+                runtimeState.Positions?.Advance(visibleTopLogicalRow, rowsAdvanced,
+                    scroll.Proof is RowShiftProof.Anchor or RowShiftProof.Overlap);
+            else
+                throw NavigationFailure("无法确认滚动后所有待扫描行仍在画面内。", scroll.DiagnosticDetails);
 
-            runtimeState.Positions?.Advance(visibleTopLogicalRow, rowsAdvanced, signatureEvidence.Reason == "anchor_1_row_confirmed");
             visibleTopLogicalRow = Math.Min(maxVisibleTop, visibleTopLogicalRow + rowsAdvanced);
             lastScrollChangedViewport = true;
             scanLog.WriteEvent("OVERLAP_SCROLL_ACCEPTED", $"iteration={iteration}, fromTop={beforeTop}, toTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, decision={signatureEvidence.Decision}, signatureBestRows={signatureEvidence.BestRows}, signatureBestScore={signatureEvidence.BestScore}, signatureSecondScore={signatureEvidence.SecondScore}, signatureMargin={signatureEvidence.Margin}, reason={signatureEvidence.Reason}, scannedThisViewport={scannedThisViewport}, scannedRows={scannedLogicalRows.Count}/{totalRows}");
@@ -1340,6 +1685,22 @@ public sealed partial class ScanController
             throw NavigationFailure($"重叠签名扫描达到保护上限仍未完成：scannedRows={scannedLogicalRows.Count}/{totalRows}, missing={string.Join(",", missing)}。");
         }
 
+        if (unknown || counters.Visited != inventoryCount
+            || verifyEnd && (!inventory.Covers(counters.VisitedPositions, columns)
+                || counters.Visited != counters.Queued + counters.Filtered || !runtimeState.Positions!.Trusted))
+            throw NavigationFailure("扫描位置数与仓库数量不一致，已保留本次结果。");
+        // After actually visiting the final row, a second view is available.
+        // A transient missing tile must not grant removal of the omitted disc.
+        if (verifyEnd && (lastRowColumns < columns || singlePage))
+        {
+            var finalCount = await ReadVisiblePrefixAsync(window, profile, singlePage ? 1 : 4,
+                scanLog, token, runtimeState.Continuity, visibleTopLogicalRow);
+            if (finalCount != (singlePage ? inventoryCount : lastRowColumns))
+                throw NavigationFailure("末行数量与扫描时不一致，已保留已识别的驱动盘。");
+        }
+        if (runtimeState.Continuity is { } finalPosition)
+            await finalPosition.CheckAsync(visibleTopLogicalRow, null, "complete", token);
+        counters.TraversalComplete = true;
         scanLog.Write($"End: overlap-signature-page completed. visited={counters.Visited}, expectedInventory={inventoryCount}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}.");
         Report(progress, counters, $"已完成重叠签名扫描：访问 {counters.Visited}/{inventoryCount}。");
     }
@@ -1369,10 +1730,8 @@ public sealed partial class ScanController
         var rowSignatureRects = BuildVisualRowSignatureRects(listGridRect, visibleRows);
         var rois = BuildRois(window, profile, panelRect);
         var statOffset = window.ToScreenPoint(profile.Point("statBackgroundOffset"), clientToScreen: false);
-        var statRowBackground = profile.Color("statRowBackground");
 
         scanLog.Write($"Traversal: safe-band viewport. inventoryCount={inventoryCount}, totalRows={totalRows}, visibleRows={visibleRows}, columns={columns}, lastRowColumns={lastRowColumns}, maxVisibleTop={maxVisibleTop}, listGrid={listGridRect}, panelProbe={panelChangeProbeRect}, scrollTickDelta={profile.ScrollTickDelta}.");
-        await WaitForListStableAsync(window, profile, listGridRect, scanLog, token);
 
         var visibleTopLogicalRow = 1;
         for (var logicalRow = 1; logicalRow <= totalRows; logicalRow++)
@@ -1413,7 +1772,6 @@ public sealed partial class ScanController
                 panelRect,
                 rois,
                 statOffset,
-                statRowBackground,
                 logicalRow,
                 visualRow,
                 isBottom: logicalRow == totalRows,
@@ -1434,6 +1792,7 @@ public sealed partial class ScanController
             }
         }
 
+        counters.TraversalComplete = counters.CoversCount(inventoryCount);
         scanLog.Write($"End: safe-band viewport completed. visited={counters.Visited}, expectedInventory={inventoryCount}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}.");
         Report(progress, counters, $"已到达安全带扫描末尾：访问 {counters.Visited}/{inventoryCount}。");
     }
@@ -1462,7 +1821,6 @@ public sealed partial class ScanController
         var rowAlignProbeRect = ProfileRectangleOrFallback(window, profile, "rowAlignProbeRect", listGridRect);
         var rois = BuildRois(window, profile, panelRect);
         var statOffset = window.ToScreenPoint(profile.Point("statBackgroundOffset"), clientToScreen: false);
-        var statRowBackground = profile.Color("statRowBackground");
         var calibration = new ScrollCalibrationState(CaptureSignature(window, rowAlignProbeRect));
 
         scanLog.Write($"Traversal: calibrated-page. inventoryCount={inventoryCount}, totalRows={totalRows}, visibleRows={visibleRows}, columns={columns}, lastRowColumns={lastRowColumns}, listGrid={listGridRect}, rowProbe={rowAlignProbeRect}, panelProbe={panelChangeProbeRect}, scrollTickDelta={profile.ScrollTickDelta}, maxTicksPerRow={profile.ScrollMaxTicksPerRow}, calibrationRows={profile.CalibrationRows}.");
@@ -1501,7 +1859,6 @@ public sealed partial class ScanController
                     panelRect,
                     rois,
                     statOffset,
-                    statRowBackground,
                     page,
                     visualRow,
                     isBottom: logicalRow == totalRows,
@@ -1539,6 +1896,7 @@ public sealed partial class ScanController
             page++;
         }
 
+        counters.TraversalComplete = counters.CoversCount(inventoryCount);
         scanLog.Write($"End: calibrated-page completed. visited={counters.Visited}, expectedInventory={inventoryCount}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}.");
         Report(progress, counters, $"已到达计算末尾：访问 {counters.Visited}/{inventoryCount}。");
     }
@@ -1562,7 +1920,6 @@ public sealed partial class ScanController
         var listGridRect = ProfileRectangleOrFallback(window, profile, "listGridRect", BuildListGridFallback(window, profile, 4, Math.Max(1, profile.VisibleColumns)));
         var rois = BuildRois(window, profile, panelRect);
         var statOffset = window.ToScreenPoint(profile.Point("statBackgroundOffset"), clientToScreen: false);
-        var statRowBackground = profile.Color("statRowBackground");
         var totalRows = inventoryCount is > 0 ? (int)Math.Ceiling(inventoryCount.Value / 9d) : (int?)null;
         var maxScrollRows = Math.Max(0, (totalRows ?? 69) - 4);
         scanLog.Write($"Traversal: legacy third-row mode. inventoryCount={inventoryCount?.ToString() ?? "unknown"}, totalRows={totalRows?.ToString() ?? "unknown"}, maxScrollRows={maxScrollRows}, listGrid={listGridRect}, wheelDelta={profile.ScrollWheelDelta}.");
@@ -1592,7 +1949,6 @@ public sealed partial class ScanController
                 panelRect,
                 rois,
                 statOffset,
-                statRowBackground,
                 pass,
                 row,
                 bottomBefore,
@@ -1636,480 +1992,6 @@ public sealed partial class ScanController
 
         scanLog.Write("End: legacy visual row loop completed.");
         Report(progress, counters, "滚动条已到底，扫描结束。");
-    }
-
-    private static async Task<RowScanResult> ScanVisualRowAsync(
-        GameWindow window,
-        ScanProfile profile,
-        BlockingCollection<DiscCapture> queue,
-        ScanOptions options,
-        ScanRuntimeState runtimeState,
-        Counters counters,
-        IProgress<ScanProgress> progress,
-        ScanLog scanLog,
-        PointF offset,
-        PointF step,
-        Rectangle panelRect,
-        CvRect[] rois,
-        System.Drawing.Point statOffset,
-        Color statRowBackground,
-        int pass,
-        int row,
-        bool isBottom,
-        int maxColumns,
-        int? logicalRow,
-        bool treatBlankAsEnd,
-        Rectangle panelChangeProbeRect,
-        CancellationToken token,
-        bool enforceSafeBand = false,
-        int visibleTopLogicalRow = 1,
-        int maxVisibleTop = 1,
-        bool afterScroll = false,
-        bool postScrollFirstCell = false,
-        int startColumn = 1,
-        RowDetailFingerprintBuilder? rowFingerprint = null,
-        BufferedRowCapture? bufferedRow = null)
-    {
-        var currentY = offset.Y + step.Y * row;
-        ImageSignature[]? previousPanelSignatures = CaptureCurrentPanelSignatures(
-            window,
-            panelRect,
-            panelChangeProbeRect,
-            rois);
-        startColumn = Math.Clamp(startColumn, 1, maxColumns);
-        if (startColumn > 1)
-        {
-            var refreshColumn = startColumn - 1;
-            var refresh = new PointF(offset.X + step.X * refreshColumn, currentY);
-            var refreshPoint = window.ToScreenPoint(refresh);
-            scanLog.WriteEvent("ROW_RESUME_SELECTION_REFRESH", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, startColumn={startColumn}, refreshColumn={refreshColumn}, point={refreshPoint}, visibleTopLogicalRow={visibleTopLogicalRow}, state={ViewportStateLabel(visibleTopLogicalRow, maxVisibleTop)}");
-            window.MoveCursor(refreshPoint);
-            window.LeftClickCurrent();
-            await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
-            previousPanelSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
-        }
-
-        var postScrollFirstCellPending = postScrollFirstCell;
-        var bootstrappedColumns = new HashSet<int>();
-        for (var col = startColumn; col <= maxColumns; col++)
-        {
-            token.ThrowIfCancellationRequested();
-            if (bootstrappedColumns.Remove(col))
-            {
-                scanLog.WriteEvent("FIRST_PAIR_CONSUMED_CELL_SKIPPED", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                continue;
-            }
-
-            if (bufferedRow is null && options.MaxItems > 0 && counters.Queued >= options.MaxItems)
-            {
-                scanLog.Write($"End: max items reached. MaxItems={options.MaxItems}, queued={counters.Queued}.");
-                Report(progress, counters, $"已达到读取上限：{options.MaxItems}");
-                return RowScanResult.Stop;
-            }
-
-            if (enforceSafeBand && !IsSafeBandClick(row, visibleTopLogicalRow, maxVisibleTop, logicalRow ?? -1))
-            {
-                scanLog.WriteEvent("EDGE_CLICK_BLOCKED", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopLogicalRow}, maxVisibleTop={maxVisibleTop}, state={ViewportStateLabel(visibleTopLogicalRow, maxVisibleTop)}");
-                throw NavigationFailure($"安全带保护阻止点击：逻辑行 {logicalRow} 当前位于视觉第 {row} 行。");
-            }
-
-            var ocrBacklogBeforeClick = CurrentOcrBacklog(counters);
-            var throttleDecision = runtimeState.OcrThrottle?.Observe(ocrBacklogBeforeClick);
-            var adaptiveThrottleMs = throttleDecision?.DelayMilliseconds ?? 0;
-            if (throttleDecision?.Changed == true)
-            {
-                scanLog.WriteEvent("ADAPTIVE_OCR_THROTTLE", $"backlog={ocrBacklogBeforeClick}, delayMs={adaptiveThrottleMs}, highThreshold={throttleDecision.HighBacklogThreshold}, lowThreshold={throttleDecision.LowBacklogThreshold}");
-            }
-
-            if (adaptiveThrottleMs > 0)
-            {
-                await Task.Delay(adaptiveThrottleMs, token);
-            }
-
-            var sw = Stopwatch.StartNew();
-            var currentPostScrollFirstCell = postScrollFirstCellPending;
-            var current = new PointF(offset.X + step.X * col, currentY);
-            var clickPoint = window.ToScreenPoint(current);
-            var gridCellHash = rowFingerprint is null
-                ? 0UL
-                : CaptureGridCellFingerprint(window, clickPoint, step);
-            var viewportKnown = logicalRow.HasValue && maxVisibleTop > 1;
-            var visibleTopText = viewportKnown ? visibleTopLogicalRow.ToString() : "unknown";
-            var viewportStateText = viewportKnown ? ViewportStateLabel(visibleTopLogicalRow, maxVisibleTop) : "unknown";
-            scanLog.WriteEvent("CELL_MOVE", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}, point={clickPoint}, normalized=({current.X:F5},{current.Y:F5}), queued={counters.Queued}, visited={counters.Visited}");
-            window.MoveCursor(clickPoint);
-
-            var rarityProbeWatch = Stopwatch.StartNew();
-            var rarityProbe = DetectRarityAround(window, profile, clickPoint);
-            if (rarityProbe.Rarity is null)
-            {
-                await Task.Delay(25, token);
-                rarityProbe = DetectRarityAround(window, profile, clickPoint);
-            }
-            rarityProbeWatch.Stop();
-
-            var rarity = rarityProbe.Rarity;
-            if (rarity is null || options.ShowDebugImages || counters.Visited % 50 == 0)
-            {
-                scanLog.Write($"Probe pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, point={clickPoint}, rarity={rarity ?? "null"}, best={ColorText(rarityProbe.BestColor)}, bestMatch={rarityProbe.BestCandidate}, score={rarityProbe.BestScore}, secondScore={rarityProbe.SecondScore}, margin={rarityProbe.Margin}, fullScan={rarityProbe.FullScan}, bottom={isBottom}");
-            }
-            if (rarity is null)
-            {
-                if (treatBlankAsEnd)
-                {
-                    scanLog.Write($"End: blank cell at pass={pass}, visualRow={row}, col={col}. This is treated as list end after retry.");
-                    Report(progress, counters, $"第 {pass} 轮第 {row} 行第 {col} 列未检测到驱动盘卡片，扫描结束。详情见本次输出目录的 scan.log。");
-                    return RowScanResult.Stop;
-                }
-
-                throw NavigationFailure($"预期存在驱动盘，但第 {logicalRow} 行第 {col} 列未检测到品质颜色。可能发生漏扫或列表未稳定。");
-            }
-
-            if (bufferedRow is null)
-            {
-                counters.Visited++;
-            }
-
-            var selectedForExport = options.Rarities.Contains(rarity);
-            if (!selectedForExport)
-            {
-                rowFingerprint?.AddGridCell(col, rarity, gridCellHash);
-                if (bufferedRow is null)
-                {
-                    Report(progress, counters, $"跳过 {rarity} 级驱动盘。");
-                }
-                else
-                {
-                    bufferedRow.AddSkipped(col, rarity);
-                }
-
-                continue;
-            }
-
-            var firstQueuedItem = bufferedRow is null && selectedForExport && counters.Queued == 0;
-            var secondColumn = col + 1;
-            if (bufferedRow is null && firstQueuedItem && secondColumn <= maxColumns)
-            {
-                var secondClientPoint = new PointF(offset.X + step.X * secondColumn, currentY);
-                var secondClickPoint = window.ToScreenPoint(secondClientPoint);
-                var secondRarityProbe = DetectRarityAround(window, profile, secondClickPoint);
-                if (secondRarityProbe.Rarity is null)
-                {
-                    await Task.Delay(25, token);
-                    secondRarityProbe = DetectRarityAround(window, profile, secondClickPoint);
-                }
-
-                var secondRarity = secondRarityProbe.Rarity;
-                if (secondRarity is not null && options.Rarities.Contains(secondRarity))
-                {
-                    using var bootstrap = await CaptureFirstPairAsync(
-                        window,
-                        profile,
-                        panelRect,
-                        rois,
-                        statOffset,
-                        statRowBackground,
-                        panelChangeProbeRect,
-                        runtimeState,
-                        scanLog,
-                        offset,
-                        step,
-                        pass,
-                        row,
-                        col,
-                        secondColumn,
-                        maxColumns,
-                        logicalRow,
-                        visibleTopText,
-                        viewportStateText,
-                        token);
-
-                    var pair = new[]
-                    {
-                        new FirstPairCommit(col, rarity, bootstrap.First),
-                        new FirstPairCommit(secondColumn, secondRarity, bootstrap.Second)
-                    };
-                    var commitCount = options.MaxItems > 0
-                        ? Math.Min(pair.Length, options.MaxItems - counters.Queued)
-                        : pair.Length;
-                    for (var pairIndex = 0; pairIndex < commitCount; pairIndex++)
-                    {
-                        var commit = pair[pairIndex];
-                        if (pairIndex > 0)
-                        {
-                            Interlocked.Increment(ref counters.Visited);
-                        }
-
-                        ObserveAcceptedPanel(runtimeState, commit.Capture, scanLog, postScrollFirstCell: false);
-                        var pairPanelImage = commit.Capture.TakeImage();
-                        var pairCaptureRois = rois.Take(commit.Capture.VisibleRoiCount).ToArray();
-                        rowFingerprint?.AddDetailPanel(commit.Column, commit.Rarity, pairPanelImage, pairCaptureRois);
-                        var pairDebugImage = options.ShowDebugImages ? (Bitmap)pairPanelImage.Clone() : null;
-                        var pairItemIndex = Interlocked.Increment(ref counters.Queued);
-                        var pairEnqueued = false;
-                        try
-                        {
-                            queue.Add(new DiscCapture(
-                                pairItemIndex,
-                                commit.Rarity,
-                                pairPanelImage,
-                                pairCaptureRois,
-                                commit.Capture.TargetVerificationKind,
-                                runtimeState.Positions?.Capture(logicalRow, row, commit.Column)), token);
-                            pairEnqueued = true;
-                        }
-                        finally
-                        {
-                            if (!pairEnqueued)
-                            {
-                                pairPanelImage.Dispose();
-                            }
-                        }
-
-                        Report(progress, counters, options.ShowDebugImages ? $"首对识别入队 #{pairItemIndex}。" : "", debugImage: pairDebugImage);
-                    }
-
-                    previousPanelSignatures = bootstrap.CurrentPanelSignatures;
-                    postScrollFirstCellPending = false;
-                    if (commitCount > 1)
-                    {
-                        bootstrappedColumns.Add(secondColumn);
-                    }
-
-                    scanLog.WriteEvent(
-                        "FIRST_PAIR_COMMIT",
-                        $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, firstCol={col}, secondCol={secondColumn}, committed={commitCount}, queued={counters.Queued}, currentPanel={bootstrap.CurrentPanelLabel}");
-                    continue;
-                }
-            }
-
-            if (firstQueuedItem)
-            {
-                scanLog.WriteEvent(
-                    "FIRST_CELL_BASELINE_CAPTURED",
-                    $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}, probes={previousPanelSignatures?.Length ?? 0}");
-            }
-
-            scanLog.WriteEvent("CELL_CLICK", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}, point={clickPoint}");
-            var selectionProbeRect = SelectionProbeRect(window, clickPoint);
-            var selectionProbeWatch = Stopwatch.StartNew();
-            var beforeSelectionSignature = CaptureSelectionSignature(selectionProbeRect);
-            selectionProbeWatch.Stop();
-            window.LeftClickCurrent();
-            var selectionRoundTripReady = false;
-            var sceneAdaptivePanelFloorEligible = !afterScroll && !currentPostScrollFirstCell && row != 2;
-            System.Drawing.Point? selectionRefreshPoint = null;
-            var refreshCol = col > 1
-                ? col - 1
-                : col < maxColumns
-                    ? col + 1
-                    : 0;
-            if (refreshCol > 0)
-            {
-                var refresh = new PointF(offset.X + step.X * refreshCol, currentY);
-                selectionRefreshPoint = window.ToScreenPoint(refresh);
-            }
-            else
-            {
-                var refreshRow = row > 1
-                    ? row - 1
-                    : row < Math.Max(1, profile.VisibleRows)
-                        ? row + 1
-                        : 0;
-                var refreshLogicalRow = logicalRow is null || refreshRow <= 0
-                    ? -1
-                    : logicalRow.Value + refreshRow - row;
-                var refreshRowSafe = refreshRow > 0
-                    && (!enforceSafeBand
-                        || !viewportKnown
-                        || IsSafeBandClick(refreshRow, visibleTopLogicalRow, maxVisibleTop, refreshLogicalRow));
-                if (refreshRowSafe)
-                {
-                    var refresh = new PointF(offset.X + step.X, offset.Y + step.Y * refreshRow);
-                    selectionRefreshPoint = window.ToScreenPoint(refresh);
-                }
-            }
-
-            if (PanelCaptureGate.RequiresFirstCellNeighborRoundTrip(firstQueuedItem))
-            {
-                scanLog.WriteEvent("FIRST_CELL_REFRESH_REQUIRED", $"attempt=preflight, reason=deterministic_neighbor_round_trip, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
-                var refresh = await RefreshSelectionForPanelRetryAsync(window, profile, panelRect, rois, panelChangeProbeRect, scanLog, clickPoint, selectionRefreshPoint, pass, row, col, maxColumns, logicalRow, visibleTopText, viewportStateText, token);
-                if (!refresh.RefreshReady)
-                {
-                    throw new PanelCellCaptureException(
-                        pass,
-                        row,
-                        col,
-                        maxColumns,
-                        logicalRow,
-                        1,
-                        window,
-                        runtimeState.VisualProfileId,
-                        new StalePanelException("首件邻格刷新无法证明详情面板变化。"));
-                }
-
-                scanLog.WriteEvent("FIRST_CELL_REFRESH_READY", $"attempt=preflight, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                selectionRoundTripReady = refresh.SelectionRoundTripReady;
-                previousPanelSignatures = refresh.PanelSignatures;
-                selectionProbeRect = refresh.SelectionProbeRect;
-                beforeSelectionSignature = refresh.SelectionSignature;
-            }
-
-            using var panelCapture = await CaptureStablePanelWithRetryAsync(
-                window,
-                profile,
-                panelRect,
-                rois,
-                statOffset,
-                statRowBackground,
-                panelChangeProbeRect,
-                previousPanelSignatures,
-                selectionProbeRect,
-                beforeSelectionSignature,
-                runtimeState,
-                scanLog,
-                clickPoint,
-                selectionRefreshPoint,
-                pass,
-                row,
-                col,
-                maxColumns,
-                logicalRow,
-                visibleTopText,
-                viewportStateText,
-                token,
-                currentPostScrollFirstCell,
-                sceneAdaptivePanelFloorEligible,
-                firstQueuedItem,
-                selectionRoundTripReady);
-            var panelImage = panelCapture.TakeImage();
-            var captureRois = rois.Take(panelCapture.VisibleRoiCount).ToArray();
-            previousPanelSignatures = panelCapture.ProbeSignatures;
-            ObserveAcceptedPanel(runtimeState, panelCapture, scanLog, currentPostScrollFirstCell);
-            rowFingerprint?.AddDetailPanel(col, rarity, panelImage, captureRois);
-            if (!selectedForExport)
-            {
-                panelImage.Dispose();
-                if (bufferedRow is null)
-                {
-                    Report(progress, counters, $"跳过 {rarity} 级驱动盘。");
-                }
-                else
-                {
-                    bufferedRow.AddSkipped(col, rarity);
-                }
-
-                postScrollFirstCellPending = false;
-                continue;
-            }
-
-            if (bufferedRow is not null)
-            {
-                bufferedRow.AddCapture(
-                    col,
-                    rarity,
-                    panelImage,
-                    captureRois,
-                    panelCapture.TargetVerificationKind);
-                postScrollFirstCellPending = false;
-                scanLog.WriteEvent("EDGE_CLICK_BUFFERED_CELL", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, rarity={rarity}, rowHashColumns={rowFingerprint?.Count ?? 0}");
-                continue;
-            }
-
-            var debugImage = options.ShowDebugImages ? (Bitmap)panelImage.Clone() : null;
-            var ocrBacklogBeforeEnqueue = CurrentOcrBacklog(counters);
-            var itemIndex = Interlocked.Increment(ref counters.Queued);
-            var enqueueWait = Stopwatch.StartNew();
-            var enqueued = false;
-            try
-            {
-                queue.Add(new DiscCapture(
-                    itemIndex,
-                    rarity,
-                    panelImage,
-                    captureRois,
-                    panelCapture.TargetVerificationKind,
-                    runtimeState.Positions?.Capture(logicalRow, row, col)), token);
-                enqueued = true;
-            }
-            finally
-            {
-                enqueueWait.Stop();
-                if (!enqueued)
-                {
-                    panelImage.Dispose();
-                }
-            }
-
-            if (enqueueWait.ElapsedMilliseconds >= 120)
-            {
-                scanLog.Write($"OCR queue backpressure: waited {enqueueWait.ElapsedMilliseconds}ms to enqueue #{itemIndex}, queueCount={queue.Count}.");
-            }
-
-            scanLog.WriteEvent("CELL_TIMING", $"index={itemIndex}, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, afterScroll={afterScroll}, postScrollFirstCell={currentPostScrollFirstCell}, panelWaitMs={panelCapture.WaitMilliseconds:F1}, enqueueWaitMs={enqueueWait.Elapsed.TotalMilliseconds:F1}, fallback={panelCapture.UsedFallback}, visibleRois={panelCapture.VisibleRoiCount}/{rois.Length}, totalMs={sw.ElapsedMilliseconds}, panelFrames={panelCapture.FrameCount}, changeMs={FormatOptionalMs(panelCapture.ChangeMilliseconds)}, selectionChangeMs={FormatOptionalMs(panelCapture.SelectionChangeMilliseconds)}, fullRoiMs={FormatOptionalMs(panelCapture.FullRoiMilliseconds)}, stableMs={FormatOptionalMs(panelCapture.StableMilliseconds)}, panelTextStableMs={FormatOptionalMs(panelCapture.PanelTextStableMilliseconds)}, panelStableSource={panelCapture.PanelStableSource}, panelStabilityReason={panelCapture.PanelStabilityReason}, targetSelectionStableFrames={panelCapture.TargetSelectionStableFrames}, targetVerificationKind={panelCapture.TargetVerificationKind}, rarityProbeMs={rarityProbeWatch.Elapsed.TotalMilliseconds:F1}, selectionProbeMs={selectionProbeWatch.Elapsed.TotalMilliseconds:F1}, captureMs={panelCapture.CaptureMilliseconds:F1}, signatureMs={panelCapture.SignatureMilliseconds:F1}, visibleRoiMs={panelCapture.VisibleRoiMilliseconds:F1}, frameLoopMs={panelCapture.FrameLoopMilliseconds:F1}, frameToBitmapMs={panelCapture.FrameToBitmapMilliseconds:F1}, bitmapCreatedCount={panelCapture.BitmapCreatedCount}, quickAccept={panelCapture.QuickAccept}, quickRejectReason={panelCapture.QuickRejectReason}, adaptiveThrottleMs={adaptiveThrottleMs}, ocrBacklogBeforeEnqueue={ocrBacklogBeforeEnqueue}, adaptivePanelMinMs={panelCapture.MinimumAcceptMilliseconds}, adaptivePanelSamples={panelCapture.AdaptiveSampleCount}, adaptivePanelReason={panelCapture.AdaptiveReason}, panelAcceptMode={panelCapture.PanelAcceptMode}, postScrollAcceptMode={panelCapture.PostScrollPanelAcceptMode}, panelMinFloorMs={panelCapture.PanelMinAcceptFloorMs}, roiCompleteFrames={panelCapture.RoiCompleteFrames}, selectedStableFrames={panelCapture.SelectedStableFrames}, acceptGateReason={panelCapture.AcceptGateReason}, panelFloorMode={panelCapture.PanelFloorMode}, sameRowPanelFloorMs={panelCapture.SameRowPanelFloorMs}, postScrollPanelFloorMs={panelCapture.PostScrollPanelFloorMs}, panelFloorReason={panelCapture.PanelFloorReason}, floorWaitLimitedMs={panelCapture.FloorWaitLimitedMilliseconds:F1}, panelAcceptElapsedVsFloorMs={panelCapture.PanelAcceptElapsedVsFloorMilliseconds:F1}, scrollTickDelayMs={runtimeState.EffectiveScrollTickDelayMs}, accept={panelCapture.AcceptReason}");
-            postScrollFirstCellPending = false;
-            var queueMessage = options.ShowDebugImages || itemIndex % 25 == 0
-                ? $"入队 #{itemIndex}：{rarity}，{captureRois.Length} 个文本区域，用时 {sw.ElapsedMilliseconds}ms。"
-                : "";
-            Report(progress, counters, queueMessage, debugImage: debugImage);
-        }
-
-        return RowScanResult.Completed;
-    }
-
-    private static RowScanResult CommitBufferedRow(
-        BufferedRowCapture bufferedRow,
-        BlockingCollection<DiscCapture> queue,
-        ScanOptions options,
-        Counters counters,
-        IProgress<ScanProgress> progress,
-        ScanLog scanLog,
-        int logicalRow,
-        CancellationToken token)
-    {
-        foreach (var cell in bufferedRow.Cells.OrderBy(cell => cell.Column))
-        {
-            token.ThrowIfCancellationRequested();
-            if (options.MaxItems > 0 && counters.Queued >= options.MaxItems)
-            {
-                scanLog.Write($"End: max items reached while committing buffered row. MaxItems={options.MaxItems}, queued={counters.Queued}.");
-                return RowScanResult.Stop;
-            }
-
-            Interlocked.Increment(ref counters.Visited);
-            if (!cell.HasCapture)
-            {
-                Report(progress, counters, $"跳过 {cell.Rarity} 级驱动盘。");
-                continue;
-            }
-
-            var image = cell.TakeImage();
-            var itemIndex = Interlocked.Increment(ref counters.Queued);
-            var enqueued = false;
-            try
-            {
-                queue.Add(new DiscCapture(
-                    itemIndex,
-                    cell.Rarity,
-                    image,
-                    cell.Rois,
-                    cell.TargetVerificationKind), token);
-                enqueued = true;
-            }
-            finally
-            {
-                if (!enqueued)
-                {
-                    image.Dispose();
-                }
-            }
-
-            scanLog.WriteEvent("EDGE_CLICK_BUFFER_COMMIT", $"logicalRow={logicalRow}, col={cell.Column}, index={itemIndex}, rarity={cell.Rarity}, queued={counters.Queued}, visited={counters.Visited}");
-            Report(progress, counters, options.ShowDebugImages ? $"缓冲行入队 #{itemIndex}。" : "");
-        }
-
-        return RowScanResult.Completed;
     }
 
     private static ScanTraversalMode ResolveTraversalMode(ScanOptions options, ScanProfile profile)
@@ -2349,7 +2231,7 @@ public sealed partial class ScanController
         var scrolled = false;
         while (visibleTopLogicalRow < desiredTop)
         {
-            var result = await ScrollSafeBandOneRowWithRetryAsync(
+            var result = await ScrollVerifiedRowAsync(
                 window,
                 profile,
                 scrollAcceptMode,
@@ -2366,53 +2248,12 @@ public sealed partial class ScanController
                 throw NavigationFailure($"安全带逐行滚动失败：{result.Message}", result.DiagnosticDetails);
             }
 
-            var rowsAdvanced = result.RowsAdvanced;
-            if (rowsAdvanced <= 0)
-            {
-                throw NavigationFailure("安全带逐行滚动没有得到可提交的正向位移。", result.DiagnosticDetails);
-            }
-            var nextVisibleTop = Math.Min(maxVisibleTop, visibleTopLogicalRow + rowsAdvanced);
-            if (rowsAdvanced != 1)
-            {
-                scanLog.Write($"Safe-band viewport detected wheel overshoot: previousTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, nextTop={nextVisibleTop}, desiredTop={desiredTop}.");
-                if (nextVisibleTop > desiredTop)
-                {
-                    if (!profile.AllowScrollRecovery)
-                    {
-                        scanLog.WriteEvent("ROW_SCROLL_STRICT_STOP", $"previousTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, nextTop={nextVisibleTop}, desiredTop={desiredTop}, recoveryAllowed={profile.AllowScrollRecovery}");
-                        throw NavigationFailure($"安全带逐行滚动越过目标行：previousTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, nextTop={nextVisibleTop}, desiredTop={desiredTop}。当前为单向严格模式，已禁止自动上翻恢复；请重试。");
-                    }
-
-                    var recovery = await ScrollSafeBandOneRowUpAsync(
-                        window,
-                        profile,
-                        listGridRect,
-                        rowSignatureRects,
-                        nextVisibleTop,
-                        scanLog,
-                        scrollTickDelayOverrideMs,
-                        token);
-                    if (!recovery.Success)
-                    {
-                        throw NavigationFailure($"安全带逐行滚动越过目标行且回退失败：previousTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, nextTop={nextVisibleTop}, desiredTop={desiredTop}, recovery={recovery.Message}。为避免重复读取，本次停止。");
-                    }
-
-                    var rowsRecovered = recovery.RowsAdvanced;
-                    if (rowsRecovered <= 0)
-                    {
-                        throw NavigationFailure("安全带回退没有得到可提交的位移。", recovery.DiagnosticDetails);
-                    }
-                    nextVisibleTop = Math.Max(1, nextVisibleTop - rowsRecovered);
-                    if (nextVisibleTop > desiredTop)
-                    {
-                        throw NavigationFailure($"安全带逐行滚动越过目标行且回退后仍越过目标行：previousTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, rowsRecovered={rowsRecovered}, recoveredTop={nextVisibleTop}, desiredTop={desiredTop}。为避免重复读取，本次停止。");
-                    }
-
-                    scanLog.WriteEvent("ROW_SCROLL_RECOVERY_ACCEPTED", $"previousTop={visibleTopLogicalRow}, desiredTop={desiredTop}, recoveredTop={nextVisibleTop}, rowsAdvanced={rowsAdvanced}, rowsRecovered={rowsRecovered}");
-                }
-            }
-
-            visibleTopLogicalRow = nextVisibleTop;
+            if (result.RowsAdvanced != 1)
+                throw NavigationFailure("安全带滚动未确认单行位移。", result.DiagnosticDetails);
+            if (result.AfterRows is { } expected)
+                await ConfirmHandoffAsync(window, profile, listGridRect, rowSignatureRects, expected,
+                    result.ExpectedSelection, scanLog, token);
+            visibleTopLogicalRow++;
             scrolled = true;
         }
 
@@ -2455,7 +2296,11 @@ public sealed partial class ScanController
             || (visualRow == 4 && atBottom);
     }
 
-    private static IEnumerable<OverlapRowCandidate> BuildOverlapScanCandidates(
+    internal static bool CanRecoverOverlap(IReadOnlySet<int> scanned, int top, int maxTop, int totalRows) =>
+        top >= 1 && top + 2 <= maxTop && scanned.Contains(top + 2)
+        && VerifyOverlapGapCoverage(scanned, top, 2, 4, totalRows).Safe;
+
+    internal static IEnumerable<OverlapRowCandidate> BuildOverlapScanCandidates(
         int visibleTopLogicalRow,
         int maxVisibleTop,
         int totalRows,
@@ -2544,555 +2389,7 @@ public sealed partial class ScanController
         return visibleTopLogicalRow == maxVisibleTop ? "Bottom" : "Middle";
     }
 
-    private static async Task<ScrollRowsResult> ScrollSafeBandOneRowWithRetryAsync(
-        GameWindow window,
-        ScanProfile profile,
-        ScrollAcceptMode scrollAcceptMode,
-        Rectangle listGridRect,
-        IReadOnlyList<Rectangle> rowSignatureRects,
-        int visibleTopLogicalRow,
-        int maxVisibleTop,
-        bool allowTwoRows,
-        ScanLog scanLog,
-        int scrollTickDelayOverrideMs,
-        CancellationToken token,
-        SelectionAnchorSettings? anchor = null)
-    {
-        var delay = Math.Max(120, EffectiveScrollTickDelay(profile, scrollTickDelayOverrideMs) * 2);
-        ScrollRowsResult last = default;
-        for (var attempt = 1; attempt <= 3; attempt++)
-        {
-            last = await ScrollSafeBandOneRowAsync(window, profile, scrollAcceptMode, listGridRect, rowSignatureRects, visibleTopLogicalRow, maxVisibleTop, allowTwoRows, scanLog, scrollTickDelayOverrideMs, token, anchor);
-            if (last.Success)
-            {
-                return last;
-            }
-
-            if (!last.Retryable)
-            {
-                scanLog.Write($"Safe-band scroll stopped without retry: visibleTopLogicalRow={visibleTopLogicalRow}, failure={last.Message}");
-                return last;
-            }
-
-            if (attempt < 3)
-            {
-                scanLog.Write($"Safe-band scroll retry {attempt + 1}/3: visibleTopLogicalRow={visibleTopLogicalRow}, failure={last.Message}");
-                await Task.Delay(delay, token);
-                delay = Math.Min(360, delay + 120);
-            }
-        }
-
-        scanLog.Write($"Safe-band scroll failed after retries: visibleTopLogicalRow={visibleTopLogicalRow}, failure={last.Message}");
-        return last;
-    }
-
-    private static async Task<ScrollRowsResult> ScrollSafeBandOneRowAsync(
-        GameWindow window,
-        ScanProfile profile,
-        ScrollAcceptMode scrollAcceptMode,
-        Rectangle listGridRect,
-        IReadOnlyList<Rectangle> rowSignatureRects,
-        int visibleTopLogicalRow,
-        int maxVisibleTop,
-        bool allowTwoRows,
-        ScanLog scanLog,
-        int scrollTickDelayOverrideMs,
-        CancellationToken token,
-        SelectionAnchorSettings? anchor = null)
-    {
-        if (visibleTopLogicalRow >= maxVisibleTop)
-        {
-            return ScrollRowsResult.Fail($"already at bottom visibleTopLogicalRow={visibleTopLogicalRow}", retryable: false);
-        }
-
-        return await ScrollVerifiedRowShiftAsync(
-            window,
-            profile,
-            scrollAcceptMode,
-            listGridRect,
-            rowSignatureRects,
-            visibleTopLogicalRow,
-            maxVisibleTop,
-            upward: false,
-            allowTwoRows,
-            scanLog,
-            scrollTickDelayOverrideMs,
-            token,
-            anchor);
-    }
-
-    private static async Task<ScrollRowsResult> ScrollSafeBandOneRowUpAsync(
-        GameWindow window,
-        ScanProfile profile,
-        Rectangle listGridRect,
-        IReadOnlyList<Rectangle> rowSignatureRects,
-        int visibleTopLogicalRow,
-        ScanLog scanLog,
-        int scrollTickDelayOverrideMs,
-        CancellationToken token)
-    {
-        if (visibleTopLogicalRow <= 1)
-        {
-            return ScrollRowsResult.Fail($"already at top visibleTopLogicalRow={visibleTopLogicalRow}", retryable: false);
-        }
-
-        return await ScrollVerifiedRowShiftAsync(
-            window,
-            profile,
-            ScrollAcceptMode.Safe,
-            listGridRect,
-            rowSignatureRects,
-            visibleTopLogicalRow,
-            maxVisibleTop: visibleTopLogicalRow,
-            upward: true,
-            allowTwoRows: false,
-            scanLog,
-            scrollTickDelayOverrideMs,
-            token);
-    }
-
-    private static async Task<ScrollRowsResult> ScrollVerifiedRowShiftAsync(
-        GameWindow window,
-        ScanProfile profile,
-        ScrollAcceptMode scrollAcceptMode,
-        Rectangle listGridRect,
-        IReadOnlyList<Rectangle> rowSignatureRects,
-        int visibleTopLogicalRow,
-        int maxVisibleTop,
-        bool upward,
-        bool allowTwoRows,
-        ScanLog scanLog,
-        int scrollTickDelayOverrideMs,
-        CancellationToken token,
-        SelectionAnchorSettings? anchor = null)
-    {
-        // The game consumes standard wheel detents reliably. Fractional -30 pulses can be
-        // animated without being committed by the list after the 2026-07 game update.
-        var configuredDelta = profile.ScrollWheelDelta != 0 ? profile.ScrollWheelDelta : profile.ScrollTickDelta;
-        var delta = upward ? -configuredDelta : configuredDelta;
-        var targetTop = upward ? visibleTopLogicalRow - 1 : visibleTopLogicalRow + 1;
-        var direction = upward ? "up" : "down";
-        var startEvent = upward ? "ROW_SCROLL_RECOVERY_START" : "ROW_SCROLL_START";
-        var tickEvent = upward ? "ROW_SCROLL_RECOVERY_TICK" : "ROW_SCROLL_TICK";
-        var doneEvent = upward ? "ROW_SCROLL_RECOVERED" : "ROW_SCROLL_DONE";
-        var maxTicks = Math.Min(VerifiedScrollTransactionLimit, ScrollSmallTickLimit(profile));
-        var wheelPoint = window.ToScreenPoint(profile.Point("listWheelArea"));
-        var neutralPoint = ListNeutralPoint(window, listGridRect);
-        var effectiveScrollTickDelayMs = EffectiveScrollTickDelay(profile, scrollTickDelayOverrideMs);
-        var pollMilliseconds = Math.Max(10, profile.LoadPollMs);
-        window.MoveCursor(neutralPoint);
-        anchor ??= ResolveSelectionAnchor(new ScanOptions(), profile, scanLog);
-        var anchorTracking = !upward && anchor.Enabled;
-        ViewportSignatures beforeViewport;
-        SelectionGridCell? confirmedBaselineExpected = null;
-        if (anchorTracking)
-        {
-            var baseline = await ConfirmAnchorBaselineAsync(
-                window,
-                profile,
-                listGridRect,
-                rowSignatureRects,
-                neutralPoint,
-                pollMilliseconds,
-                visibleTopLogicalRow,
-                anchor.ForceActive,
-                scanLog,
-                token);
-            if (!baseline.Success)
-            {
-                scanLog.WriteEvent(
-                    "WHEEL_ANCHOR_CONFLICT",
-                    $"fromTop={visibleTopLogicalRow}, reason=anchor_baseline_unconfirmed, expected={baseline.Expected?.ToString() ?? "unknown"}, message={baseline.Message}");
-                return ScrollRowsResult.Fail(
-                    $"selection anchor baseline unconfirmed: {baseline.Message}",
-                    retryable: false,
-                    diagnosticDetails: new Dictionary<string, object?>
-                    {
-                        ["reason"] = "anchor_baseline_unconfirmed",
-                        ["expected"] = baseline.Expected?.ToString(),
-                        ["attempts"] = baseline.Attempts,
-                        ["waitMilliseconds"] = baseline.WaitMilliseconds
-                    });
-            }
-
-            beforeViewport = baseline.Viewport;
-            confirmedBaselineExpected = baseline.Expected;
-        }
-        else
-        {
-            beforeViewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, null);
-        }
-        var baselineAnchor = beforeViewport.Anchor;
-        var anchorUsable = anchorTracking && baselineAnchor is { Unique: true, Row: >= 2 and <= 3 };
-        var anchorActive = anchorUsable && anchor.Verify;
-        if (anchorTracking)
-        {
-            scanLog.WriteEvent("WHEEL_ANCHOR_BASELINE_STATE", $"fromTop={visibleTopLogicalRow}, usable={anchorUsable}, expected={confirmedBaselineExpected?.ToString() ?? "unknown"}, {baselineAnchor?.Describe()}");
-            if (!anchorUsable)
-            {
-                scanLog.WriteEvent("WHEEL_ANCHOR_FALLBACK", $"fromTop={visibleTopLogicalRow}, reason=baseline_unavailable, mode={anchor.Mode}");
-                if (anchor.Mode == SelectionAnchorMode.Strict) return ScrollRowsResult.Fail("selection anchor unavailable before wheel input", retryable: false);
-            }
-        }
-        var beforeGrid = beforeViewport.Grid;
-        var beforeRows = beforeViewport.Rows;
-        var beforeScrollbar = CaptureScrollbarThumbProbe(window, profile);
-        var scrollbarPixelsPerRow = ScrollbarPixelsPerLogicalRow(window, profile, beforeScrollbar, maxVisibleTop);
-        var latestViewport = beforeViewport;
-        var previousObservedGrid = beforeGrid;
-        var totalWatch = Stopwatch.StartNew();
-        var wheelWaitMilliseconds = 0.0;
-        var signatureMilliseconds = 0.0;
-        var settleStartedTicks = new HashSet<int>();
-        scanLog.WriteEvent(startEvent, $"direction={direction}, fromTop={visibleTopLogicalRow}, toTop={targetTop}, maxVisibleTop={maxVisibleTop}, delta={delta}, inputMode=standard_detent_hold, detentsPerTick={VerifiedScrollDetentBurstCount}, detentIntervalMs={VerifiedScrollDetentBurstIntervalMs}, hoverSettleMs={VerifiedScrollHoverSettleMilliseconds}, releaseSamples={VerifiedScrollReleaseSamples}, configuredScrollWheelDelta={profile.ScrollWheelDelta}, configuredScrollTickDelta={profile.ScrollTickDelta}, maxTicks={maxTicks}, samplesPerTick={RowScrollCoordinator.MaximumSamplesPerTick}, scrollTickDelayMs={effectiveScrollTickDelayMs}, wheelPoint={wheelPoint}, neutralPoint={neutralPoint}");
-
-        var result = await RowScrollCoordinator.RunAsync(
-            maxTicks,
-            scrollAcceptMode,
-            pollMilliseconds,
-            async (tick, cancellationToken) =>
-            {
-                scanLog.WriteEvent(tickEvent, $"direction={direction}, fromTop={visibleTopLogicalRow}, toTop={targetTop}, tick={tick}/{maxTicks}, delta={delta}, detents={VerifiedScrollDetentBurstCount}, intervalMs={VerifiedScrollDetentBurstIntervalMs}");
-                window.MoveCursor(wheelPoint);
-                await Task.Delay(VerifiedScrollHoverSettleMilliseconds, cancellationToken);
-                for (var detent = 1; detent <= VerifiedScrollDetentBurstCount; detent++)
-                {
-                    window.MouseWheel(delta);
-                    if (detent < VerifiedScrollDetentBurstCount)
-                    {
-                        await Task.Delay(VerifiedScrollDetentBurstIntervalMs, cancellationToken);
-                    }
-                }
-
-                // Keep the cursor over the list while the game consumes the wheel gesture.
-                // Moving it away immediately can leave the new smooth-scrolling list below
-                // its snap threshold and make it spring back to the previous row.
-                var wait = Stopwatch.StartNew();
-                await Task.Delay(effectiveScrollTickDelayMs, cancellationToken);
-                wait.Stop();
-                wheelWaitMilliseconds += VerifiedScrollHoverSettleMilliseconds
-                    + wait.Elapsed.TotalMilliseconds
-                    + Math.Max(0, VerifiedScrollDetentBurstCount - 1) * VerifiedScrollDetentBurstIntervalMs;
-            },
-            async (tick, sample, phase, cancellationToken) =>
-            {
-                if (phase == RowScrollPhase.Settle || sample > 1)
-                {
-                    await Task.Delay(pollMilliseconds, cancellationToken);
-                }
-
-                var signatureWatch = Stopwatch.StartNew();
-                latestViewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, anchorTracking ? profile : null, anchorUsable ? baselineAnchor!.Column : null);
-                signatureWatch.Stop();
-                signatureMilliseconds += signatureWatch.Elapsed.TotalMilliseconds;
-                var movedDistance = SignatureDistance(beforeGrid, latestViewport.Grid);
-                var frameDistance = SignatureDistance(previousObservedGrid, latestViewport.Grid);
-                previousObservedGrid = latestViewport.Grid;
-                var verification = upward
-                    ? VerifyOneRowUp(beforeRows, latestViewport.Rows)
-                    : VerifyOneRowDown(beforeRows, latestViewport.Rows);
-                var structuralEvidence = RowAdvanceEvaluator.Evaluate(
-                    verification.NoMoveScore,
-                    verification.OneRowScore,
-                    verification.TwoRowScore,
-                    movedDistance);
-                var structuralObservation = new RowScrollObservation(structuralEvidence, frameDistance);
-                var scrollbar = !anchorActive && (structuralObservation.Stable || sample == 1)
-                    ? CaptureScrollbarThumbProbe(window, profile)
-                    : default;
-                var directionalScrollbarDelta = DirectionalScrollbarDelta(beforeScrollbar, scrollbar, upward);
-                var evidence = directionalScrollbarDelta is int pixelDelta
-                    ? RowAdvanceEvaluator.ReconcileScrollbarPosition(structuralEvidence, pixelDelta, scrollbarPixelsPerRow)
-                    : structuralEvidence;
-                var estimatedScrollbarRows = directionalScrollbarDelta is int overshotPixelDelta && scrollbarPixelsPerRow >= 1
-                    ? Math.Max(0, overshotPixelDelta) / scrollbarPixelsPerRow
-                    : (double?)null;
-                if (estimatedScrollbarRows > 1.5)
-                {
-                    evidence = evidence with
-                    {
-                        Decision = RowAdvanceDecision.TwoRows,
-                        BestRows = Math.Max(2, (int)Math.Round(estimatedScrollbarRows.Value, MidpointRounding.AwayFromZero)),
-                        Strong = true,
-                        Reason = "scrollbar_overshot_above_single_row_limit"
-                    };
-                }
-
-                var anchorStructuralEvidence = anchorUsable ? EvaluateAnchorStructure(beforeViewport, latestViewport) : structuralEvidence;
-                if (anchorActive) evidence = SelectionAnchorAdvancePolicy.Reconcile(
-                    anchorStructuralEvidence, latestViewport.Anchor!, baselineAnchor!.Row!.Value);
-
-                var observation = new RowScrollObservation(evidence, frameDistance, anchorActive ? null : directionalScrollbarDelta,
-                    anchorActive && latestViewport.Anchor!.Unique ? baselineAnchor!.Row - latestViewport.Anchor.Row : null);
-                if (anchorTracking) scanLog.WriteEvent("WHEEL_ANCHOR_SAMPLE", $"fromTop={visibleTopLogicalRow}, phase={phase}, {latestViewport.Anchor?.Describe()}, structuralDecision={anchorStructuralEvidence.Decision}, structuralStrong={anchorStructuralEvidence.Strong}, legacyStructuralDecision={structuralEvidence.Decision}");
-                var sampleLimit = phase == RowScrollPhase.FastProbe
-                    ? RowScrollCoordinator.MaximumSamplesPerTick.ToString()
-                    : "settle";
-                scanLog.WriteEvent("ROW_SCROLL_EVIDENCE", $"direction={direction}, phase={phase}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={tick}/{maxTicks}, sample={sample}/{sampleLimit}, decision={evidence.Decision}, bestRows={evidence.BestRows}, bestScore={evidence.BestScore}, secondScore={evidence.SecondScore}, margin={evidence.Margin}, strong={evidence.Strong}, movedDistance={evidence.MovedDistance}, frameDistance={frameDistance}, stable={observation.Stable}, scrollbarFound={scrollbar.Found}, scrollbarCenter={scrollbar.CenterY}, scrollbarDelta={ScrollbarDelta(beforeScrollbar, scrollbar)}, directionalScrollbarDelta={directionalScrollbarDelta}, scrollbarPixelsPerRow={scrollbarPixelsPerRow:F3}, scrollbarRun={scrollbar.StartY}-{scrollbar.EndY}, scores=0:{evidence.NoMoveScore}|1:{evidence.OneRowScore}|2:{evidence.TwoRowScore}, reason={evidence.Reason}");
-                return observation;
-            },
-            trace =>
-            {
-                var traceEvidence = trace.Observation.Evidence;
-                if (trace.Action.StartsWith("enter_settle", StringComparison.Ordinal) && settleStartedTicks.Add(trace.Tick))
-                {
-                    scanLog.WriteEvent("ROW_SCROLL_SETTLE_START", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={trace.Tick}/{maxTicks}, triggerDecision={traceEvidence.Decision}, triggerAction={trace.Action}, frameDistance={trace.Observation.FrameDistance}, timeoutMs={RowScrollCoordinator.MaximumSettleMilliseconds}, pollMs={pollMilliseconds}, reason={traceEvidence.Reason}");
-                }
-
-                if (trace.Action == "accept_settled")
-                {
-                    scanLog.WriteEvent("ROW_SCROLL_SETTLE_ACCEPT", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={trace.Tick}/{maxTicks}, sample={trace.Sample}, decision={traceEvidence.Decision}, bestScore={traceEvidence.BestScore}, margin={traceEvidence.Margin}, movedDistance={traceEvidence.MovedDistance}, frameDistance={trace.Observation.FrameDistance}, reason={traceEvidence.Reason}");
-                }
-                else if (trace.Action == "stop_ambiguous")
-                {
-                    scanLog.WriteEvent("ROW_SCROLL_SETTLE_TIMEOUT", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={trace.Tick}/{maxTicks}, sample={trace.Sample}, decision={traceEvidence.Decision}, bestScore={traceEvidence.BestScore}, margin={traceEvidence.Margin}, movedDistance={traceEvidence.MovedDistance}, frameDistance={trace.Observation.FrameDistance}, timeoutMs={RowScrollCoordinator.MaximumSettleMilliseconds}, reason={traceEvidence.Reason}");
-                }
-                else if (trace.Action == "retry_after_full_no_move_window")
-                {
-                    scanLog.WriteEvent("ROW_SCROLL_SECOND_TRANSACTION_ALLOWED", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={trace.Tick}/{maxTicks}, sample={trace.Sample}, decision={traceEvidence.Decision}, movedDistance={traceEvidence.MovedDistance}, frameDistance={trace.Observation.FrameDistance}, scrollbarDelta={trace.Observation.ScrollbarPixelDelta}, stableNoMoveFrames=3, timeoutMs={RowScrollCoordinator.MaximumSettleMilliseconds}, reason={traceEvidence.Reason}");
-                }
-
-                if (traceEvidence.Decision == RowAdvanceDecision.NoMove)
-                {
-                    scanLog.WriteEvent("ROW_SCROLL_NO_MOVE_CONFIRMED", $"direction={direction}, phase={trace.Phase}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={trace.Tick}/{maxTicks}, sample={trace.Sample}, action={trace.Action}, bestScore={traceEvidence.BestScore}, margin={traceEvidence.Margin}, movedDistance={traceEvidence.MovedDistance}, frameDistance={trace.Observation.FrameDistance}, reason={traceEvidence.Reason}");
-                }
-            },
-            token);
-
-        var settleTimeoutProvisional = RowScrollReleasePolicy.TryCreateSettleTimeoutProvisional(
-            result,
-            out var provisionalEvidence);
-        var anchorRescue = anchorActive && latestViewport.Anchor is { Unique: true }
-            && baselineAnchor!.Row - latestViewport.Anchor.Row == 1;
-        var provisionalAccepted = result.Accepted || settleTimeoutProvisional || anchorRescue;
-        if (anchorRescue && !result.Accepted && !settleTimeoutProvisional)
-            scanLog.WriteEvent("WHEEL_ANCHOR_RESCUE", $"fromTop={visibleTopLogicalRow}, reason={result.Evidence.Reason}");
-        if (settleTimeoutProvisional)
-        {
-            scanLog.WriteEvent("ROW_SCROLL_SETTLE_RELEASE_VERIFY", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, tick={result.Tick}/{maxTicks}, sample={result.Sample}, provisionalDecision={provisionalEvidence.Decision}, bestRows={provisionalEvidence.BestRows}, bestScore={provisionalEvidence.BestScore}, secondScore={provisionalEvidence.SecondScore}, margin={provisionalEvidence.Margin}, movedDistance={provisionalEvidence.MovedDistance}, frameDistance={result.Observation.FrameDistance}, reason={provisionalEvidence.Reason}");
-        }
-
-        var finalObservation = result.Observation;
-        var releaseConfirmed = false;
-        var releaseLegacyEvidence = result.Evidence;
-        var legacyReleaseStable = 0;
-        var anchorReleaseStable = 0;
-        var anchorReleaseTracker = new SelectionAnchorReleaseTracker();
-        int? releasedAnchorRows = null;
-        RowAdvanceDecision? legacyReleaseDecision = null;
-        var releaseAnchorConflict = false;
-        var releaseFallback = false;
-        var bottomStableFrames = 0;
-        window.MoveCursor(neutralPoint);
-        if (provisionalAccepted || anchorTracking)
-        {
-            RowAdvanceDecision? releaseDecision = null;
-            var releaseStableFrames = 0;
-            var previousReleaseGrid = latestViewport.Grid;
-            var releaseLimit = anchorTracking ? anchor.Policy.ReleaseMaxSamples : VerifiedScrollReleaseSamples;
-            for (var releaseSample = 1; releaseSample <= releaseLimit; releaseSample++)
-            {
-                await Task.Delay(pollMilliseconds, token);
-                var signatureWatch = Stopwatch.StartNew();
-                var releasedViewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, anchorTracking ? profile : null, anchorUsable ? baselineAnchor!.Column : null);
-                signatureWatch.Stop();
-                signatureMilliseconds += signatureWatch.Elapsed.TotalMilliseconds;
-                var movedDistance = SignatureDistance(beforeGrid, releasedViewport.Grid);
-                var frameDistance = SignatureDistance(previousReleaseGrid, releasedViewport.Grid);
-                previousReleaseGrid = releasedViewport.Grid;
-                latestViewport = releasedViewport;
-                var verification = upward
-                    ? VerifyOneRowUp(beforeRows, releasedViewport.Rows)
-                    : VerifyOneRowDown(beforeRows, releasedViewport.Rows);
-                var releaseStructuralEvidence = RowAdvanceEvaluator.Evaluate(
-                    verification.NoMoveScore,
-                    verification.OneRowScore,
-                    verification.TwoRowScore,
-                    movedDistance);
-                var releaseScrollbar = CaptureScrollbarThumbProbe(window, profile);
-                var trackBottom = window.ToScreenPoint(profile.Point("scrollBarBottom")).Y;
-                bottomStableFrames = releaseScrollbar.Found && releaseScrollbar.EndY >= trackBottom - Math.Max(2, window.ClientScreenRect.Height / 270)
-                    ? bottomStableFrames + 1 : 0;
-                var releaseScrollbarDelta = DirectionalScrollbarDelta(beforeScrollbar, releaseScrollbar, upward);
-                var releaseEvidence = releaseScrollbarDelta is int releasePixelDelta
-                    ? RowAdvanceEvaluator.ReconcileScrollbarPosition(releaseStructuralEvidence, releasePixelDelta, scrollbarPixelsPerRow)
-                    : releaseStructuralEvidence;
-                releaseLegacyEvidence = releaseEvidence;
-                var stableFrame = frameDistance <= RowScrollCoordinator.StableFrameTolerance;
-                if (stableFrame && releaseEvidence.Decision is RowAdvanceDecision.OneRow or RowAdvanceDecision.TwoRows)
-                    legacyReleaseStable = legacyReleaseDecision == releaseEvidence.Decision ? legacyReleaseStable + 1 : 1;
-                else legacyReleaseStable = 0;
-                legacyReleaseDecision = releaseEvidence.Decision;
-                if (anchorUsable)
-                {
-                    var observed = releasedViewport.Anchor!;
-                    var anchored = SelectionAnchorAdvancePolicy.Reconcile(EvaluateAnchorStructure(beforeViewport, releasedViewport), observed, baselineAnchor!.Row!.Value);
-                    anchorReleaseTracker.Observe(observed, anchored, stableFrame);
-                    anchorReleaseStable = anchorReleaseTracker.StableFrames;
-                    releasedAnchorRows = observed.Unique ? baselineAnchor.Row - observed.Row : null;
-                    releaseAnchorConflict = anchored.Reason is "anchor_structure_conflict" or "anchor_grid_movement_conflict" or "anchor_impossible_shift";
-                    scanLog.WriteEvent("WHEEL_ANCHOR_RELEASE", $"fromTop={visibleTopLogicalRow}, sample={releaseSample}, {observed.Describe()}, anchorRowsAdvanced={releasedAnchorRows?.ToString() ?? "unknown"}, stableFrames={anchorReleaseStable}, decision={anchored.Decision}, reason={anchored.Reason}");
-                    if (anchorActive) releaseEvidence = anchored;
-                }
-                finalObservation = new RowScrollObservation(releaseEvidence, frameDistance, anchorActive ? null : releaseScrollbarDelta, releasedAnchorRows);
-
-                if (finalObservation.Stable
-                    && releaseEvidence.Decision is RowAdvanceDecision.OneRow or RowAdvanceDecision.TwoRows)
-                {
-                    if (releaseDecision == releaseEvidence.Decision)
-                    {
-                        releaseStableFrames++;
-                    }
-                    else
-                    {
-                        releaseDecision = releaseEvidence.Decision;
-                        releaseStableFrames = 1;
-                    }
-                }
-                else
-                {
-                    releaseDecision = null;
-                    releaseStableFrames = 0;
-                }
-
-                scanLog.WriteEvent("ROW_SCROLL_RELEASE_EVIDENCE", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, sample={releaseSample}/{releaseLimit}, provisionalDecision={provisionalEvidence.Decision}, decision={releaseEvidence.Decision}, bestRows={releaseEvidence.BestRows}, bestScore={releaseEvidence.BestScore}, secondScore={releaseEvidence.SecondScore}, margin={releaseEvidence.Margin}, movedDistance={releaseEvidence.MovedDistance}, frameDistance={frameDistance}, stable={finalObservation.Stable}, stableMatches={releaseStableFrames}/{VerifiedScrollReleaseStableFrames}, scrollbarFound={releaseScrollbar.Found}, scrollbarCenter={releaseScrollbar.CenterY}, directionalScrollbarDelta={releaseScrollbarDelta}, scrollbarPixelsPerRow={scrollbarPixelsPerRow:F3}, scores=0:{releaseEvidence.NoMoveScore}|1:{releaseEvidence.OneRowScore}|2:{releaseEvidence.TwoRowScore}, reason={releaseEvidence.Reason}");
-                if (releaseStableFrames >= VerifiedScrollReleaseStableFrames
-                    && (!anchorActive || anchorReleaseStable >= anchor.Policy.RequiredStableFrames))
-                {
-                    releaseConfirmed = true;
-                    break;
-                }
-            }
-            if (anchorActive && !releaseConfirmed && !releaseAnchorConflict
-                && latestViewport.Anchor is { Unique: false } && anchor.Mode == SelectionAnchorMode.Verify
-                && legacyReleaseStable >= VerifiedScrollReleaseStableFrames)
-            {
-                // Re-evaluate the same release frames. No new gesture or baseline is permitted here.
-                releaseFallback = true;
-                releaseConfirmed = true;
-                provisionalAccepted = true;
-                finalObservation = finalObservation with { Evidence = releaseLegacyEvidence };
-                scanLog.WriteEvent("WHEEL_ANCHOR_FALLBACK", $"fromTop={visibleTopLogicalRow}, reason=release_anchor_unavailable, legacyDecision={releaseLegacyEvidence.Decision}");
-            }
-        }
-
-        if (anchor.Mode == SelectionAnchorMode.Shadow && anchorUsable)
-        {
-            var anchorReady = anchorReleaseStable >= anchor.Policy.RequiredStableFrames;
-            var legacyRows = provisionalAccepted && releaseConfirmed ? finalObservation.Evidence.AcceptedRows : null;
-            var agreement = anchorReady && legacyRows.HasValue ? (legacyRows == releasedAnchorRows ? "true" : "false") : "na";
-            scanLog.WriteEvent("WHEEL_ANCHOR_SHADOW", $"fromTop={visibleTopLogicalRow}, agreement={agreement}, anchorRows={releasedAnchorRows?.ToString() ?? "unknown"}, legacyRows={legacyRows?.ToString() ?? "unknown"}, wouldRescue={anchorReady && releasedAnchorRows == 1 && !legacyRows.HasValue}");
-        }
-        if (anchorActive && releaseAnchorConflict)
-            scanLog.WriteEvent("WHEEL_ANCHOR_CONFLICT", $"fromTop={visibleTopLogicalRow}, reason={finalObservation.Evidence.Reason}");
-        if (anchorActive && result.Outcome == RowScrollCoordinatorOutcome.NoMovementStop
-            && SelectionAnchorAdvancePolicy.IsObservedBottom(result.Tick, anchorReleaseStable, releasedAnchorRows, bottomStableFrames, anchor.Policy.RequiredStableFrames))
-        {
-            scanLog.WriteEvent("WHEEL_ANCHOR_BOTTOM_CONFIRMED", $"fromTop={visibleTopLogicalRow}, ticks={result.Tick}, anchorRows=0, bottomStableFrames={bottomStableFrames}, evidence=anchor_zero_and_thumb_at_track_end");
-            return ScrollRowsResult.Fail("observed bottom confirmed by zero anchor movement and track end", retryable: false,
-                evidence: finalObservation.Evidence, diagnosticDetails: new Dictionary<string, object?> { ["observedBottom"] = true });
-        }
-
-        totalWatch.Stop();
-
-        var evidence = result.Outcome == RowScrollCoordinatorOutcome.NoMovementStop && !releaseConfirmed
-            ? result.Evidence with { Reason = "scroll_no_movement_after_max_ticks" }
-            : finalObservation.Evidence;
-        if (provisionalAccepted && !releaseConfirmed)
-        {
-            evidence = evidence with
-            {
-                Decision = RowAdvanceDecision.Ambiguous,
-                Reason = "cursor_release_unconfirmed"
-            };
-        }
-        else if (provisionalAccepted && evidence.Decision != provisionalEvidence.Decision)
-        {
-            scanLog.WriteEvent("ROW_SCROLL_RELEASE_RECLASSIFIED", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, provisionalDecision={provisionalEvidence.Decision}, finalDecision={evidence.Decision}, movedDistance={evidence.MovedDistance}, frameDistance={finalObservation.FrameDistance}, scores=0:{evidence.NoMoveScore}|1:{evidence.OneRowScore}|2:{evidence.TwoRowScore}, reason={evidence.Reason}");
-        }
-
-        var observationPhase = provisionalAccepted ? "PostCursorRelease" : result.Phase.ToString();
-        var details = ScanDiagnosticDetails.RowScroll(
-            direction,
-            result.Tick,
-            maxTicks,
-            result.Sample,
-            evidence.Decision,
-            evidence.NoMoveScore,
-            evidence.OneRowScore,
-            evidence.TwoRowScore,
-            evidence.BestScore,
-            evidence.SecondScore,
-            evidence.Margin,
-            evidence.MovedDistance,
-            finalObservation.FrameDistance,
-            observationPhase,
-            result.SettleSamples,
-            result.SettleElapsedMilliseconds,
-            evidence.Reason);
-        scanLog.WriteEvent("ROW_SCROLL_TIMING", $"direction={direction}, phase={observationPhase}, fromTop={visibleTopLogicalRow}, toTop={targetTop}, tick={result.Tick}/{maxTicks}, scroll_tick_wait_ms={wheelWaitMilliseconds:F1}, list_stable_ms={Math.Max(0, totalWatch.Elapsed.TotalMilliseconds - wheelWaitMilliseconds - signatureMilliseconds):F1}, row_signature_ms={signatureMilliseconds:F1}, settle_samples={result.SettleSamples}, settle_elapsed_ms={result.SettleElapsedMilliseconds:F1}, post_scroll_viewport_ms={totalWatch.Elapsed.TotalMilliseconds:F1}");
-
-        if (!provisionalAccepted)
-        {
-            if (result.Outcome == RowScrollCoordinatorOutcome.NoMovementStop)
-            {
-                scanLog.WriteEvent("ROW_SCROLL_FAIL", $"direction={direction}, fromTop={visibleTopLogicalRow}, expectedToTop={targetTop}, ticks={result.Tick}/{maxTicks}, decision={evidence.Decision}, movedDistance={evidence.MovedDistance}, scores=0:{evidence.NoMoveScore}|1:{evidence.OneRowScore}|2:{evidence.TwoRowScore}, reason=scroll_no_movement_after_max_ticks");
-                return ScrollRowsResult.Fail(
-                    $"scroll produced no confirmed movement after {result.Tick} tick(s)",
-                    retryable: false,
-                    evidence,
-                    details);
-            }
-
-            scanLog.WriteEvent("ROW_SCROLL_AMBIGUOUS_STOP", $"direction={direction}, phase={result.Phase}, fromTop={visibleTopLogicalRow}, expectedToTop={targetTop}, tick={result.Tick}/{maxTicks}, sample={result.Sample}, settleSamples={result.SettleSamples}, settleElapsedMs={result.SettleElapsedMilliseconds:F1}, decision={evidence.Decision}, bestRows={evidence.BestRows}, bestScore={evidence.BestScore}, secondScore={evidence.SecondScore}, margin={evidence.Margin}, movedDistance={evidence.MovedDistance}, frameDistance={result.Observation.FrameDistance}, scores=0:{evidence.NoMoveScore}|1:{evidence.OneRowScore}|2:{evidence.TwoRowScore}, reason={evidence.Reason}");
-            return ScrollRowsResult.Fail(
-                $"scroll evidence remained ambiguous after {result.Sample} sample(s): {evidence.Reason}",
-                retryable: false,
-                evidence,
-                details);
-        }
-
-        if (!releaseConfirmed)
-        {
-            scanLog.WriteEvent("ROW_SCROLL_RELEASE_UNCONFIRMED", $"direction={direction}, fromTop={visibleTopLogicalRow}, expectedToTop={targetTop}, provisionalDecision={provisionalEvidence.Decision}, decision={evidence.Decision}, movedDistance={evidence.MovedDistance}, frameDistance={finalObservation.FrameDistance}, scores=0:{evidence.NoMoveScore}|1:{evidence.OneRowScore}|2:{evidence.TwoRowScore}, reason={evidence.Reason}");
-            return ScrollRowsResult.Fail(
-                "scroll movement did not remain confirmed after releasing the list hover",
-                retryable: false,
-                evidence,
-                details);
-        }
-
-        var rowsAdvanced = evidence.AcceptedRows ?? 0;
-        if (rowsAdvanced <= 0)
-        {
-            return ScrollRowsResult.Fail("row-scroll coordinator accepted a non-positive decision", retryable: false, evidence, details);
-        }
-
-        if (rowsAdvanced == 2 && !allowTwoRows)
-        {
-            scanLog.WriteEvent("ROW_SCROLL_OVERSHOT_BLOCKED", $"direction={direction}, fromTop={visibleTopLogicalRow}, requestedToTop={targetTop}, rowsAdvanced=2, tick={result.Tick}/{maxTicks}, sample={result.Sample}, bestScore={evidence.BestScore}, margin={evidence.Margin}, movedDistance={evidence.MovedDistance}, reason=strict_single_row_path");
-            return ScrollRowsResult.Fail(
-                "scroll advanced two rows while the current traversal requires exactly one row",
-                retryable: false,
-                evidence,
-                details);
-        }
-
-        var estimatedTop = upward
-            ? Math.Max(1, visibleTopLogicalRow - rowsAdvanced)
-            : Math.Min(maxVisibleTop, visibleTopLogicalRow + rowsAdvanced);
-        if (anchorTracking && anchor.Verify)
-            scanLog.WriteEvent("WHEEL_ANCHOR_DECISION", $"fromTop={visibleTopLogicalRow}, mode={anchor.Mode}, rowsAdvanced={rowsAdvanced}, source={(anchorActive && !releaseFallback ? "anchor" : "fallback")}, reason={evidence.Reason}");
-        scanLog.WriteEvent(doneEvent, $"direction={direction}, phase={observationPhase}, fromTop={visibleTopLogicalRow}, estimatedToTop={estimatedTop}, requestedToTop={targetTop}, rowsAdvanced={rowsAdvanced}, tick={result.Tick}/{maxTicks}, sample={result.Sample}, settleSamples={result.SettleSamples}, settleElapsedMs={result.SettleElapsedMilliseconds:F1}, decision={evidence.Decision}, bestScore={evidence.BestScore}, margin={evidence.Margin}, movedDistance={evidence.MovedDistance}, frameDistance={finalObservation.FrameDistance}, reason={evidence.Reason}");
-        return ScrollRowsResult.Ok(
-            $"confirmed {direction} movement of {rowsAdvanced} row(s) from {visibleTopLogicalRow}",
-            rowsAdvanced,
-            latestViewport.Rows,
-            evidence,
-            details);
-    }
-
-    private static Rectangle[] BuildVisualRowSignatureRects(Rectangle listGridRect, int visibleRows)
+    internal static Rectangle[] BuildVisualRowSignatureRects(Rectangle listGridRect, int visibleRows)
     {
         var rects = new Rectangle[Math.Max(1, visibleRows)];
         var rowHeight = listGridRect.Height / (double)rects.Length;
@@ -3110,7 +2407,7 @@ public sealed partial class ScanController
         return rects;
     }
 
-    private static System.Drawing.Point ListNeutralPoint(GameWindow window, Rectangle listGridRect)
+    private static System.Drawing.Point ListNeutralPoint(IPanelWindow window, Rectangle listGridRect)
     {
         var bounds = window.ClientScreenRect;
         return new System.Drawing.Point(
@@ -3118,7 +2415,7 @@ public sealed partial class ScanController
             Math.Clamp(listGridRect.Top + (listGridRect.Height / 2), bounds.Top + 1, bounds.Bottom - 2));
     }
 
-    private static Rectangle SelectionProbeRect(GameWindow window, System.Drawing.Point clickPoint)
+    internal static Rectangle SelectionProbeRect(IPanelWindow window, System.Drawing.Point clickPoint)
     {
         var bounds = window.ClientScreenRect;
         const int halfWidth = 72;
@@ -3130,13 +2427,18 @@ public sealed partial class ScanController
         return Rectangle.FromLTRB(left, top, right, bottom);
     }
 
-    private static RowVisualSignature[] CaptureRowSignatures(GameWindow window, IReadOnlyList<Rectangle> rowSignatureRects)
+    internal static bool SameViewport(RowVisualSignature[] before, RowVisualSignature[] after, bool fixedThumb = false)
     {
-        var signatures = new RowVisualSignature[rowSignatureRects.Count];
-        if (rowSignatureRects.Count == 0)
-        {
-            return signatures;
-        }
+        if (before.Length == 0 || before.Length != after.Length) return false;
+        var distances = before.Zip(after, ViewportContinuity.StationaryDistance).ToArray();
+        return (distances.Max() <= RowAdvanceEvaluator.MatchTolerance
+            && distances.Average() <= RowAdvanceEvaluator.MovementTolerance)
+            || (fixedThumb && ViewportContinuity.StationaryRows(distances, fixedThumb));
+    }
+
+    internal static RowVisualSignature[] CaptureRowSignatures(IPanelWindow window, IReadOnlyList<Rectangle> rowSignatureRects)
+    {
+        if (rowSignatureRects.Count == 0) return [];
 
         var bounds = rowSignatureRects[0];
         for (var i = 1; i < rowSignatureRects.Count; i++)
@@ -3144,7 +2446,14 @@ public sealed partial class ScanController
             bounds = Rectangle.Union(bounds, rowSignatureRects[i]);
         }
 
-        using var image = window.CaptureFrame(bounds);
+        using var image = window.CaptureStaticFrame(bounds);
+        return ReadRowSignatures(image, bounds, rowSignatureRects);
+    }
+
+    internal static RowVisualSignature[] ReadRowSignatures(CapturedFrame image, Rectangle bounds,
+        IReadOnlyList<Rectangle> rowSignatureRects)
+    {
+        var signatures = new RowVisualSignature[rowSignatureRects.Count];
         for (var i = 0; i < signatures.Length; i++)
         {
             var rect = rowSignatureRects[i];
@@ -3154,26 +2463,23 @@ public sealed partial class ScanController
         return signatures;
     }
 
-    private static ViewportSignatures CaptureViewportSignatures(GameWindow window, Rectangle listGridRect, IReadOnlyList<Rectangle> rowSignatureRects,
-        ScanProfile? anchorProfile = null, int? anchorColumn = null)
+    private static ViewportSignatures CaptureViewportSignatures(IPanelWindow window, Rectangle listGridRect, IReadOnlyList<Rectangle> rowSignatureRects,
+        ScanProfile? anchorProfile = null, int? anchorColumn = null, bool staticSample = false)
     {
         var bounds = anchorProfile is null ? listGridRect : Rectangle.Intersect(Rectangle.Inflate(listGridRect,
             Math.Max(1, (int)Math.Ceiling(anchorProfile.VisualProbes.SelectionAnchor.CaptureInflatePixels * window.ClientScreenRect.Width / 1920.0)), 0), window.ClientScreenRect);
-        using var image = window.CaptureFrame(bounds);
-        var rows = new RowVisualSignature[rowSignatureRects.Count];
-        for (var i = 0; i < rows.Length; i++)
-        {
-            var rect = rowSignatureRects[i];
-            rows[i] = RowVisualSignatureExtractor.Create(image, new Rectangle(rect.Left - bounds.Left, rect.Top - bounds.Top, rect.Width, rect.Height));
-        }
-
+        using var image = staticSample ? window.CaptureStaticFrame(bounds) : window.CaptureFrame(bounds);
+        var rows = ReadRowSignatures(image, bounds, rowSignatureRects);
+        var geometry = anchorProfile is null ? default : SelectionAnchorGeometry.FromProfile(anchorProfile, window.ClientScreenRect, bounds);
         return new ViewportSignatures(
             CreateSignature(image, new Rectangle(listGridRect.X - bounds.X, listGridRect.Y - bounds.Y, listGridRect.Width, listGridRect.Height)),
             rows,
             anchorProfile is null ? null : SelectionAnchorDetector.FindUnique(image,
-                SelectionAnchorGeometry.FromProfile(anchorProfile, window.ClientScreenRect, bounds), anchorProfile.VisualProbes.SelectionAnchor, anchorColumn),
+                geometry, anchorProfile.VisualProbes.SelectionAnchor, anchorColumn),
             anchorProfile is null ? null : CaptureAnchorRowSignatures(image,
-                SelectionAnchorGeometry.FromProfile(anchorProfile, window.ClientScreenRect, bounds), listGridRect.X - bounds.X, listGridRect.Width));
+                geometry, listGridRect.X - bounds.X, listGridRect.Width),
+            image.IsNewFrame,
+            image.FrameSequence);
     }
 
     private static RowScrollVerification VerifyOneRowDown(IReadOnlyList<RowVisualSignature> beforeRows, IReadOnlyList<RowVisualSignature> afterRows)
@@ -3181,14 +2487,6 @@ public sealed partial class ScanController
         var noMove = AverageSignatureDistance(beforeRows, afterRows, [(0, 0), (1, 1), (2, 2), (3, 3)]);
         var oneRow = AverageSignatureDistance(beforeRows, afterRows, [(1, 0), (2, 1), (3, 2)]);
         var twoRows = AverageSignatureDistance(beforeRows, afterRows, [(2, 0), (3, 1)]);
-        return new RowScrollVerification(oneRow, noMove, twoRows);
-    }
-
-    private static RowScrollVerification VerifyOneRowUp(IReadOnlyList<RowVisualSignature> beforeRows, IReadOnlyList<RowVisualSignature> afterRows)
-    {
-        var noMove = AverageSignatureDistance(beforeRows, afterRows, [(0, 0), (1, 1), (2, 2), (3, 3)]);
-        var oneRow = AverageSignatureDistance(beforeRows, afterRows, [(0, 1), (1, 2), (2, 3)]);
-        var twoRows = AverageSignatureDistance(beforeRows, afterRows, [(0, 2), (1, 3)]);
         return new RowScrollVerification(oneRow, noMove, twoRows);
     }
 
@@ -3356,41 +2654,6 @@ public sealed partial class ScanController
         return ScrollRowsResult.Fail($"list did not move after {maxTicks} wheel ticks");
     }
 
-    private static async Task WaitForListStableAsync(GameWindow window, ScanProfile profile, Rectangle listGridRect, ScanLog scanLog, CancellationToken token)
-    {
-        var timeout = TimeSpan.FromMilliseconds(Math.Max(
-            Math.Max(1, profile.MinListStableTimeoutMs),
-            Math.Min(profile.LoadTimeoutMs, Math.Max(1, profile.ListStableTimeoutMs))));
-        var interval = TimeSpan.FromMilliseconds(Math.Max(15, profile.LoadPollMs));
-        var start = DateTime.UtcNow;
-        var stableFrames = 0;
-        var requiredStableFrames = Math.Max(1, profile.ListStableConfirmFrames);
-        var previous = CaptureSignature(window, listGridRect);
-
-        while (DateTime.UtcNow - start < timeout)
-        {
-            token.ThrowIfCancellationRequested();
-            await Task.Delay(interval, token);
-            var current = CaptureSignature(window, listGridRect);
-            if (SignatureDistance(previous, current) <= ListStableTolerance)
-            {
-                stableFrames++;
-                if (stableFrames >= requiredStableFrames)
-                {
-                    return;
-                }
-            }
-            else
-            {
-                stableFrames = 0;
-            }
-
-            previous = current;
-        }
-
-        scanLog.Write($"List stable wait timed out after {timeout.TotalMilliseconds:F0}ms; continuing with best effort.");
-    }
-
     private static WarehouseHeaderProbeResult ReadWarehouseHeader(
         Bitmap source,
         Rectangle headerRect,
@@ -3422,11 +2685,11 @@ public sealed partial class ScanController
             var normalized = normalizedOcr.Count > 0
                 ? WarehousePreflightEvaluator.EvaluateHeader(normalizedOcr[0].Text, normalizedOcr[0].Score, policy, usedNormalizedImage: true)
                 : WarehousePreflightEvaluator.EvaluateHeader(string.Empty, 0, policy, usedNormalizedImage: true);
-            var selected = WarehousePreflightEvaluator.ChooseHeaderResult(raw, normalized);
+            var selected = WarehouseRecovery.MergeReadings(raw, normalized);
             scanLog.Write($"Warehouse header OCR evaluated. rawText='{SanitizeLogValue(raw.NormalizedText)}', rawConfidence={raw.Confidence:F3}, normalizedText='{SanitizeLogValue(normalized.NormalizedText)}', normalizedConfidence={normalized.Confidence:F3}, selected={(selected.UsedNormalizedImage ? "normalized" : "raw")}, headerDetected={selected.HeaderDetected}, headerScore={selected.HeaderScore}, inventoryCountDetected={selected.InventoryCountDetected}.");
             return selected;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             scanLog.Write($"Warehouse header OCR exception: {ex.GetType().Name}: {SanitizeLogValue(ex.Message)}");
             return new WarehouseHeaderProbeResult(false, 0, 4, 0, null, null, false, string.Empty);
@@ -3435,56 +2698,66 @@ public sealed partial class ScanController
 
     private static async Task<InventoryCountConsensusResult> ReadInventoryCountConsensusAsync(
         GameWindow window,
-        ScanProfile profile,
+        WarehouseMonitorPlan plan,
         PaddleOcrRecognizer recognizer,
         WarehousePreflightPolicy policy,
         ScanLog scanLog,
-        CancellationToken token)
+        CancellationToken token, bool maskCount = false)
     {
         var required = Math.Clamp(policy.CountConsensusFrames, 2, 3);
         var maximumAttempts = Math.Clamp(policy.CountMaximumAttempts, required, 5);
         var poll = TimeSpan.FromMilliseconds(Math.Clamp(policy.PollMilliseconds, 100, 1000));
-        var headerRect = window.ToScreenRectangle(profile.Rectangle("inventoryCount"));
-        var votes = new Dictionary<(int Current, int Capacity), int>();
+        var votes = new InventoryVotes(required);
         var bestConsensus = 0;
-
-        for (var attempt = 1; attempt <= maximumAttempts; attempt++)
+        var confirmedPages = 0;
+        var lastWrong = false;
+        var limit = maximumAttempts;
+        for (var attempt = 1; attempt <= limit; attempt++)
         {
             token.ThrowIfCancellationRequested();
-            using var headerImage = window.Capture(headerRect);
-            var result = ReadWarehouseHeader(
-                headerImage,
-                new Rectangle(Point.Empty, headerImage.Size),
-                recognizer,
-                policy,
-                scanLog);
-            if (result.HeaderDetected && result.InventoryCount is int current && result.InventoryCapacity is int capacity)
+            if (!window.IsForeground || !window.GeometryMatches) break;
+            var probe = CaptureWarehouseStrongProbe(window, plan, recognizer, policy, scanLog);
+            var result = probe.Header;
+            var wrong = WarehouseRecovery.WrongCategory(result.NormalizedText);
+            if (wrong && lastWrong) return default;
+            lastWrong = wrong;
+            var healthy = probe.Passed && !wrong;
+            if (!healthy)
             {
-                var key = (current, capacity);
-                var count = votes.TryGetValue(key, out var existing) ? existing + 1 : 1;
-                votes[key] = count;
-                bestConsensus = Math.Max(bestConsensus, count);
-                scanLog.WriteEvent("INVENTORY_COUNT_CONSENSUS", $"attempt={attempt}/{maximumAttempts}, accepted=True, countDetected=True, consensusFrames={count}/{required}, normalizedRetry={result.UsedNormalizedImage}, headerScore={result.HeaderScore}");
-                if (count >= required)
-                {
-                    return new InventoryCountConsensusResult(current, capacity, count, attempt);
-                }
+                votes = new InventoryVotes(required);
+                bestConsensus = 0;
+                // A late bad frame needs two fresh page confirmations, not
+                // permission to reuse the count from before the interruption.
+                if (confirmedPages > 0) limit = Math.Min(maximumAttempts + required, Math.Max(limit, attempt + required));
+            }
+            confirmedPages = healthy ? confirmedPages + 1 : 0;
+            if (!maskCount && healthy && result.Confidence >= policy.ExactTitleMinimumConfidence
+                && result.InventoryCount is int current && result.InventoryCapacity is int capacity)
+            {
+                var accepted = votes.Add(current, capacity, !result.HeaderDetected || result.SeparateCount);
+                bestConsensus = votes.Best;
+                scanLog.WriteEvent("INVENTORY_COUNT_CONSENSUS", $"attempt={attempt}/{limit}, accepted={accepted}, consensusFrames={votes.Best}, detail={!result.HeaderDetected}, separateCount={result.SeparateCount}");
+                if (accepted) return new InventoryCountConsensusResult(current, capacity, votes.Best, attempt);
             }
             else
             {
-                scanLog.WriteEvent("INVENTORY_COUNT_CONSENSUS", $"attempt={attempt}/{maximumAttempts}, accepted=False, countDetected={result.InventoryCountDetected}, consensusFrames={bestConsensus}/{required}, normalizedRetry={result.UsedNormalizedImage}, headerScore={result.HeaderScore}");
+                scanLog.WriteEvent("INVENTORY_COUNT_CONSENSUS", $"attempt={attempt}/{limit}, accepted=False, countDetected={result.InventoryCountDetected}, consensusFrames={bestConsensus}/{required}, normalizedRetry={result.UsedNormalizedImage}, headerScore={result.HeaderScore}");
             }
 
-            if (attempt < maximumAttempts)
+            if (attempt < limit)
             {
                 await Task.Delay(poll, token);
             }
         }
 
-        return new InventoryCountConsensusResult(null, null, bestConsensus, maximumAttempts);
+        return new InventoryCountConsensusResult(null, null, bestConsensus, limit, confirmedPages >= 2);
     }
 
-    private static WarehouseMonitorPlan CreateWarehouseMonitorPlan(GameWindow window, ScanProfile profile)
+    private WarehouseRecovery BuildRecovery(GameWindow window, ScanProfile profile, Rectangle bounds) =>
+        new(_wikiData, new[] { "name", "level", "mainStat" }
+            .Select(key => ToLocalRectangle(window.ToScreenRectangle(profile.Rectangle(key)), bounds, bounds.Size)).ToArray());
+
+    private WarehouseMonitorPlan CreateWarehouseMonitorPlan(GameWindow window, ScanProfile profile)
     {
         var headerRect = window.ToScreenRectangle(profile.Rectangle("inventoryCount"));
         var listGridRect = ProfileRectangleOrFallback(
@@ -3495,7 +2768,7 @@ public sealed partial class ScanController
         var detailRect = window.ToScreenRectangle(profile.Rectangle("detailPanel"));
         var confirmationBounds = Rectangle.Intersect(
             window.ClientScreenRect,
-            Rectangle.Union(Rectangle.Union(headerRect, listGridRect), detailRect));
+            Rectangle.Union(Rectangle.Union(Rectangle.Inflate(headerRect, headerRect.Width / 16, headerRect.Height / 3), listGridRect), detailRect));
         var driveDiscOffset = window.ToScreenPoint(profile.Point("driveDiscOffset"));
         var driveDiscStepNormalized = profile.Point("driveDiscStep");
         var driveDiscStep = window.ToClientSize(new SizeF(driveDiscStepNormalized.X, driveDiscStepNormalized.Y));
@@ -3511,15 +2784,18 @@ public sealed partial class ScanController
             ToLocalRectangle(listGridRect, confirmationBounds, confirmationBounds.Size),
             ToLocalRectangle(detailRect, confirmationBounds, confirmationBounds.Size),
             new Point(driveDiscOffset.X - confirmationBounds.Left, driveDiscOffset.Y - confirmationBounds.Top),
-            driveDiscStep);
+            driveDiscStep, BuildRecovery(window, profile, confirmationBounds));
     }
 
     private static WarehouseFastProbe CaptureWarehouseFastProbe(
         GameWindow window,
         WarehouseMonitorPlan plan,
-        WarehouseMonitorSignature baseline)
+        WarehouseMonitorSignature baseline,
+        GameWindow.InputFrame frame)
     {
-        using var image = window.Capture(plan.FastScreenBounds);
+        var crop = frame.CanUse(window.CaptureGeneration, Stopwatch.GetElapsedTime(frame.Started).TotalMilliseconds)
+            ? window.CropCurrent(plan.FastScreenBounds, frame.Sequence, frame.Generation) : null;
+        using var image = crop ?? window.CaptureStaticFrame(plan.FastScreenBounds);
         var health = WarehousePreflightEvaluator.EvaluateCaptureHealth(image);
         var signature = health.Passed
             ? WarehousePreflightEvaluator.CreateMonitorSignature(
@@ -3552,11 +2828,13 @@ public sealed partial class ScanController
                 plan.ConfirmationDriveDiscOffset,
                 plan.DriveDiscStep)
             : default;
+        var pageConfirmed = health.Passed && plan.Recovery.CheckPage(image, plan.ConfirmationHeaderRect,
+            ref header, structure, policy, recognizer, scanLog.Write);
         var headerSignature = health.Passed
             ? WarehousePreflightEvaluator.CreateMonitorSignature(image, [plan.ConfirmationHeaderRect])
             : new WarehouseMonitorSignature([]);
         return new WarehouseStrongProbe(
-            WarehousePreflightEvaluator.IsStrongConfirmationAccepted(health, header, structure, policy),
+            pageConfirmed,
             health,
             header,
             structure,
@@ -3566,10 +2844,23 @@ public sealed partial class ScanController
     private static Rectangle ToLocalRectangle(Rectangle screenRect, Rectangle captureBounds, Size imageSize) =>
         RelativeIntersection(screenRect, captureBounds, imageSize);
 
+    private static Rectangle CellPatch(GameWindow window, Point center)
+    {
+        var radius = Math.Clamp((int)Math.Round(36d * window.ClientScreenRect.Height / 1080), 16, 96);
+        return new Rectangle(center.X - radius, center.Y - radius, radius * 2 + 1, radius * 2 + 1);
+    }
+
     private static RarityProbe DetectRarityAround(GameWindow window, ScanProfile profile, System.Drawing.Point center)
     {
-        const int radius = 36;
-        using var image = window.Capture(new Rectangle(center.X - radius, center.Y - radius, radius * 2 + 1, radius * 2 + 1));
+        using var image = window.Capture(CellPatch(window, center));
+        return DetectRarity(profile, image);
+    }
+
+    private static RarityProbe DetectRarity(ScanProfile profile, Bitmap image) =>
+        DetectRarity(profile, image.Size, image.GetPixel);
+
+    private static RarityProbe DetectRarity(ScanProfile profile, Size size, Func<int, int, Color> pixel)
+    {
         var candidates = new[]
         {
             new VisualRarityCandidate("S", profile.Color("rarityS")),
@@ -3578,28 +2869,28 @@ public sealed partial class ScanController
         };
 
         var rarityPolicy = (profile.VisualProbes ?? new VisualProbeOptions()).Rarity ?? new RarityProbePolicy();
-        var best = ProbeBestRarity(image, candidates, FixedRaritySamplePoints(image.Width, image.Height), rarityPolicy);
+        var best = ProbeBestRarity(size, pixel, candidates, FixedRaritySamplePoints(size.Width, size.Height), rarityPolicy);
         if (best.Rarity is not null)
         {
             return best with { FullScan = false };
         }
 
-        best = ProbeBestRarity(image, candidates, CenterRaritySamplePoints(image.Width, image.Height), rarityPolicy);
+        best = ProbeBestRarity(size, pixel, candidates, CenterRaritySamplePoints(size.Width, size.Height), rarityPolicy);
         if (best.Rarity is not null)
         {
             return best with { FullScan = false };
         }
 
-        return ProbeBestRarity(image, candidates, FullRaritySamplePoints(image.Width, image.Height), rarityPolicy) with { FullScan = true };
+        return ProbeBestRarity(size, pixel, candidates, FullRaritySamplePoints(size.Width, size.Height), rarityPolicy) with { FullScan = true };
     }
 
     private static RarityProbe ProbeBestRarity(
-        Bitmap image,
+        Size size, Func<int, int, Color> pixel,
         IReadOnlyList<VisualRarityCandidate> candidates,
         IEnumerable<System.Drawing.Point> points,
         RarityProbePolicy policy)
     {
-        var result = VisualProbeEvaluator.EvaluateRarity(image, candidates, points, policy);
+        var result = VisualProbeEvaluator.EvaluateRarity(size, pixel, candidates, points, policy);
         return new RarityProbe(result.Rarity, result.BestColor, result.BestCandidate, result.BestScore, result.SecondScore, result.Margin, FullScan: false);
     }
 
@@ -3648,8 +2939,8 @@ public sealed partial class ScanController
         return $"#{color.R:X2}{color.G:X2}{color.B:X2}";
     }
 
-    private static ImageSignature[] CaptureCurrentPanelSignatures(
-        GameWindow window,
+    internal static ImageSignature[] CaptureCurrentPanelSignatures(
+        IPanelWindow window,
         Rectangle panelRect,
         Rectangle panelChangeProbeRect,
         IReadOnlyList<CvRect> rois)
@@ -3695,34 +2986,8 @@ public sealed partial class ScanController
         return CreateSignature(image, new Rectangle(System.Drawing.Point.Empty, image.Size));
     }
 
-    private static ImageSignature CaptureSelectionSignature(Rectangle rect)
-    {
-        using var image = new Bitmap(rect.Width, rect.Height);
-        using (var graphics = Graphics.FromImage(image))
-        {
-            graphics.CopyFromScreen(rect.Location, System.Drawing.Point.Empty, image.Size);
-        }
-
-        return new ImageSignature(0, SelectionVisualProbe.CreateSamples(image), EmphasizeLocalizedChanges: true);
-    }
-
-    private static Rectangle[] BuildPanelChangeProbeRects(Rectangle panelProbeRect, Rectangle panelRect, IReadOnlyList<CvRect> rois)
-    {
-        var imageSize = new System.Drawing.Size(panelRect.Width, panelRect.Height);
-        var rects = new List<Rectangle>(Math.Max(1, rois.Count));
-
-        foreach (var roi in rois)
-        {
-            rects.Add(ClampRectangle(new Rectangle(roi.X, roi.Y, roi.Width, roi.Height), imageSize));
-        }
-
-        if (rects.Count == 0)
-        {
-            rects.Add(panelProbeRect);
-        }
-
-        return rects.ToArray();
-    }
+    internal static ImageSignature CaptureSelectionSignature(IPanelWindow window, Rectangle rect) =>
+        new(0, window.CaptureSelectionSamples(rect), EmphasizeLocalizedChanges: true);
 
     private static Rectangle[] BuildPanelChangeProbeRectsForProbe(Rectangle probeScreenRect, Rectangle panelRect, IReadOnlyList<CvRect> rois)
     {
@@ -3809,23 +3074,12 @@ public sealed partial class ScanController
         return rects.ToArray();
     }
 
-    private static ImageSignature[] CreateSignatures(Bitmap image, IReadOnlyList<Rectangle> rects)
+    private static ImageSignature[] CreateSignatures(CapturedFrame image, IReadOnlyList<Rectangle> rects, ImageSignature[]? reuse = null)
     {
-        var signatures = new ImageSignature[rects.Count];
+        var signatures = reuse ?? new ImageSignature[rects.Count];
         for (var i = 0; i < signatures.Length; i++)
         {
-            signatures[i] = CreateSignature(image, rects[i]);
-        }
-
-        return signatures;
-    }
-
-    private static ImageSignature[] CreateSignatures(CapturedFrame image, IReadOnlyList<Rectangle> rects)
-    {
-        var signatures = new ImageSignature[rects.Count];
-        for (var i = 0; i < signatures.Length; i++)
-        {
-            signatures[i] = CreateSignature(image, rects[i]);
+            signatures[i] = CreateSignature(image, rects[i], reuse?[i].Samples);
         }
 
         return signatures;
@@ -3843,11 +3097,6 @@ public sealed partial class ScanController
         }
 
         return count > 0;
-    }
-
-    private static bool HasProbeChange(IReadOnlyList<ImageSignature> previousSignatures, IReadOnlyList<ImageSignature> currentSignatures, int tolerance)
-    {
-        return ProbeChangeDistance(previousSignatures, currentSignatures) > tolerance;
     }
 
     private static int ProbeChangeDistance(IReadOnlyList<ImageSignature> previousSignatures, IReadOnlyList<ImageSignature> currentSignatures)
@@ -3897,10 +3146,10 @@ public sealed partial class ScanController
         return new ImageSignature(hash, samples);
     }
 
-    private static ImageSignature CreateSignature(CapturedFrame image, Rectangle rect)
+    private static ImageSignature CreateSignature(CapturedFrame image, Rectangle rect, int[]? buffer = null)
     {
         rect = ClampRectangle(rect, image.Size);
-        var samples = new int[SignatureColumns * SignatureRows];
+        var samples = buffer ?? new int[SignatureColumns * SignatureRows];
         const ulong offset = 14695981039346656037UL;
         const ulong prime = 1099511628211UL;
         var hash = offset;
@@ -3954,1121 +3203,44 @@ public sealed partial class ScanController
             intersect.Height), imageSize);
     }
 
-    private static void ObserveAcceptedPanel(
-        ScanRuntimeState runtimeState,
-        PanelCapture panelCapture,
-        ScanLog scanLog,
-        bool postScrollFirstCell)
+    private static async Task<Exception?> DrainOcrAsync(Task[] workers, Task consumer,
+        BlockingCollection<DiscCapture> input, BlockingCollection<OcrWorkResult> output,
+        Counters counters, ScanLog log)
     {
-        runtimeState.AdaptiveTiming?.ObservePanel(
-            panelCapture.ChangeMilliseconds,
-            panelCapture.FullRoiMilliseconds,
-            panelCapture.StableMilliseconds,
-            panelCapture.WaitMilliseconds,
-            panelCapture.CaptureMilliseconds,
-            panelCapture.FrameLoopMilliseconds,
-            postScrollFirstCell);
-        runtimeState.ProfileHealth.ObservePanel(panelCapture.WaitMilliseconds, panelCapture.CaptureMilliseconds, scanLog.Write);
-        runtimeState.PanelStability.Observe(
-            panelCapture.StableMilliseconds,
-            panelCapture.PanelTextStableMilliseconds,
-            panelCapture.PanelStableSource,
-            panelCapture.PanelStabilityReason);
-        runtimeState.PanelProbeHealth.Observe(
-            panelCapture.ChangeMilliseconds,
-            panelCapture.PanelAcceptMode,
-            scanLog.Write);
-    }
-
-    private static async Task<FirstPairBootstrapResult> CaptureFirstPairAsync(
-        GameWindow window,
-        ScanProfile profile,
-        Rectangle panelRect,
-        IReadOnlyList<CvRect> rois,
-        System.Drawing.Point statOffset,
-        Color statRowBackground,
-        Rectangle panelChangeProbeRect,
-        ScanRuntimeState runtimeState,
-        ScanLog scanLog,
-        PointF offset,
-        PointF step,
-        int pass,
-        int visualRow,
-        int firstColumn,
-        int secondColumn,
-        int maxColumns,
-        int? logicalRow,
-        string visibleTopText,
-        string viewportStateText,
-        CancellationToken token)
-    {
-        var firstPoint = window.ToScreenPoint(new PointF(offset.X + step.X * firstColumn, offset.Y + step.Y * visualRow));
-        var secondPoint = window.ToScreenPoint(new PointF(offset.X + step.X * secondColumn, offset.Y + step.Y * visualRow));
-        var timeoutMs = FirstPairBootstrapTiming.ResolveMaximumWaitMilliseconds(profile.LoadTimeoutMs);
-        scanLog.WriteEvent(
-            "FIRST_PAIR_BOOTSTRAP_START",
-            $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={visualRow}, firstCol={firstColumn}, secondCol={secondColumn}, timeoutMs={timeoutMs}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}");
-
-        window.MoveCursor(firstPoint);
-        window.LeftClickCurrent();
-        await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
-        var provisionalFirstSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
-
-        PanelCapture? directSecond = null;
-        PanelCapture? directFirst = null;
+        var done = Task.WhenAll(workers);
+        Exception? failure = null;
         try
         {
-            directSecond = await CaptureFirstPairTargetAsync(
-                "second",
-                secondPoint,
-                provisionalFirstSignatures,
-                window,
-                profile,
-                panelRect,
-                rois,
-                statOffset,
-                statRowBackground,
-                panelChangeProbeRect,
-                runtimeState,
-                scanLog,
-                token,
-                timeoutMs);
-            directFirst = await CaptureFirstPairTargetAsync(
-                "first_return",
-                firstPoint,
-                directSecond.ProbeSignatures,
-                window,
-                profile,
-                panelRect,
-                rois,
-                statOffset,
-                statRowBackground,
-                panelChangeProbeRect,
-                runtimeState,
-                scanLog,
-                token,
-                timeoutMs);
-
-            var result = new FirstPairBootstrapResult(directFirst, directSecond, directFirst.ProbeSignatures, "first");
-            directFirst = null;
-            directSecond = null;
-            return result;
+            while (!done.IsCompleted)
+            {
+                try { await done.WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (TimeoutException)
+                {
+                    if (done.IsCompleted) break; // Re-throw a worker timeout via await done.
+                    try { log.WriteEvent("OCR_DRAIN_WAIT", $"workers={workers.Count(x => !x.IsCompleted)}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}"); }
+                    catch (Exception ex) when (ScanCheckpoint.StorageError(ex)) { }
+                }
+            }
+            await done;
         }
-        catch (TimeoutException ex)
+        catch (Exception ex)
         {
-            scanLog.WriteEvent("FIRST_PAIR_RECOVERED", $"phase=direct_pair, reason={SanitizeLogValue(ex.Message)}, action=search_witness");
+            failure = ex;
+            log.Write($"OCR worker failed: {ex}");
         }
         finally
         {
-            directFirst?.Dispose();
-            directSecond?.Dispose();
-        }
-
-        var witnessAttempts = 0;
-        foreach (var candidate in BuildFirstPairWitnessCandidates(window, profile, offset, step, visualRow, firstColumn, secondColumn, maxColumns))
-        {
-            token.ThrowIfCancellationRequested();
-            var rarityProbe = DetectRarityAround(window, profile, candidate.Point);
-            if (rarityProbe.Rarity is null)
-            {
-                await Task.Delay(25, token);
-                rarityProbe = DetectRarityAround(window, profile, candidate.Point);
-            }
-
-            if (rarityProbe.Rarity is null)
-            {
-                continue;
-            }
-
-            witnessAttempts++;
-            scanLog.WriteEvent("FIRST_PAIR_WITNESS_ATTEMPT", $"attempt={witnessAttempts}, visualRow={candidate.VisualRow}, col={candidate.Column}, rarity={rarityProbe.Rarity}, point={candidate.Point}");
-            var activeSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
-            PanelCapture? witness = null;
-            PanelCapture? confirmedFirst = null;
-            PanelCapture? witnessReturn = null;
-            PanelCapture? confirmedSecond = null;
+            output.CompleteAdding();
             try
             {
-                witness = await CaptureFirstPairTargetAsync(
-                    $"witness_{candidate.VisualRow}_{candidate.Column}", candidate.Point, activeSignatures,
-                    window, profile, panelRect, rois, statOffset, statRowBackground, panelChangeProbeRect,
-                    runtimeState, scanLog, token, timeoutMs);
-                scanLog.WriteEvent("FIRST_PAIR_WITNESS_READY", $"attempt={witnessAttempts}, visualRow={candidate.VisualRow}, col={candidate.Column}, waitMs={witness.WaitMilliseconds:F1}");
-
-                confirmedFirst = await CaptureFirstPairTargetAsync(
-                    "first_from_witness", firstPoint, witness.ProbeSignatures,
-                    window, profile, panelRect, rois, statOffset, statRowBackground, panelChangeProbeRect,
-                    runtimeState, scanLog, token, timeoutMs);
-                witnessReturn = await CaptureFirstPairTargetAsync(
-                    $"witness_return_{candidate.VisualRow}_{candidate.Column}", candidate.Point, confirmedFirst.ProbeSignatures,
-                    window, profile, panelRect, rois, statOffset, statRowBackground, panelChangeProbeRect,
-                    runtimeState, scanLog, token, timeoutMs);
-                confirmedSecond = await CaptureFirstPairTargetAsync(
-                    "second_from_witness", secondPoint, witnessReturn.ProbeSignatures,
-                    window, profile, panelRect, rois, statOffset, statRowBackground, panelChangeProbeRect,
-                    runtimeState, scanLog, token, timeoutMs);
-
-                scanLog.WriteEvent("FIRST_PAIR_RECOVERED", $"phase=witness_round_trip, attempt={witnessAttempts}, witnessRow={candidate.VisualRow}, witnessCol={candidate.Column}");
-                var result = new FirstPairBootstrapResult(confirmedFirst, confirmedSecond, confirmedSecond.ProbeSignatures, "second");
-                confirmedFirst = null;
-                confirmedSecond = null;
-                return result;
+                var abandoned = DisposeQueuedCaptures(input);
+                if (abandoned != 0) log.WriteEvent("OCR_QUEUE_DISCARDED", $"count={abandoned}");
+                log.WriteEvent("OCR_WORKERS_DONE", $"workers={workers.Length}, error={failure is not null}");
             }
-            catch (TimeoutException ex)
-            {
-                scanLog.WriteEvent("FIRST_PAIR_WITNESS_SKIPPED", $"attempt={witnessAttempts}, visualRow={candidate.VisualRow}, col={candidate.Column}, reason={SanitizeLogValue(ex.Message)}");
-            }
-            finally
-            {
-                witness?.Dispose();
-                confirmedFirst?.Dispose();
-                witnessReturn?.Dispose();
-                confirmedSecond?.Dispose();
-            }
+            finally { await consumer; }
         }
-
-        scanLog.WriteEvent("FIRST_PAIR_FAILED", $"reason=first_pair_witness_unavailable, attempts={witnessAttempts}, firstCol={firstColumn}, secondCol={secondColumn}");
-        var timeout = new PanelCaptureTimeoutException(
-            0, rois.Count, null, null, "first_pair_witness_unavailable",
-            false, false, 0, 2, 0);
-        throw new PanelCellCaptureException(
-            pass, visualRow, firstColumn, maxColumns, logicalRow, Math.Max(1, witnessAttempts),
-            window, runtimeState.VisualProfileId, timeout);
-    }
-
-    private static async Task<PanelCapture> CaptureFirstPairTargetAsync(
-        string label,
-        System.Drawing.Point clickPoint,
-        ImageSignature[] previousPanelSignatures,
-        GameWindow window,
-        ScanProfile profile,
-        Rectangle panelRect,
-        IReadOnlyList<CvRect> rois,
-        System.Drawing.Point statOffset,
-        Color statRowBackground,
-        Rectangle panelChangeProbeRect,
-        ScanRuntimeState runtimeState,
-        ScanLog scanLog,
-        CancellationToken token,
-        int timeoutMs)
-    {
-        token.ThrowIfCancellationRequested();
-        var selectionProbeRect = SelectionProbeRect(window, clickPoint);
-        var beforeSelectionSignature = CaptureSelectionSignature(selectionProbeRect);
-        window.MoveCursor(clickPoint);
-        window.LeftClickCurrent();
-        var capture = await CaptureStablePanelAsync(
-            window, profile, panelRect, rois, statOffset, statRowBackground, panelChangeProbeRect,
-            previousPanelSignatures, selectionProbeRect, beforeSelectionSignature, runtimeState, scanLog, token,
-            postScrollFirstCell: false,
-            sceneAdaptivePanelFloorEligible: false,
-            allowSelectionOnlyFallback: false,
-            selectionRoundTripReady: false,
-            timeoutOverrideMs: timeoutMs);
-        scanLog.WriteEvent(
-            "FIRST_PAIR_CAPTURED",
-            $"target={label}, point={clickPoint}, waitMs={capture.WaitMilliseconds:F1}, visibleRois={capture.VisibleRoiCount}/{rois.Count}, changeMs={FormatOptionalMs(capture.ChangeMilliseconds)}, stableFrames={capture.SelectedStableFrames}/{capture.RequiredStableFrames}, accept={capture.AcceptReason}");
-        return capture;
-    }
-
-    private static IReadOnlyList<FirstPairWitnessCandidate> BuildFirstPairWitnessCandidates(
-        GameWindow window,
-        ScanProfile profile,
-        PointF offset,
-        PointF step,
-        int firstVisualRow,
-        int firstColumn,
-        int secondColumn,
-        int maxColumns)
-    {
-        return FirstPairWitnessPlanner.Build(
-                firstVisualRow,
-                firstColumn,
-                secondColumn,
-                maxColumns,
-                profile.VisibleRows,
-                profile.VisibleColumns)
-            .Select(candidate => new FirstPairWitnessCandidate(
-                candidate.VisualRow,
-                candidate.Column,
-                window.ToScreenPoint(new PointF(
-                    offset.X + step.X * candidate.Column,
-                    offset.Y + step.Y * candidate.VisualRow))))
-            .ToArray();
-    }
-
-    private static async Task<PanelCapture> CaptureStablePanelWithRetryAsync(
-        GameWindow window,
-        ScanProfile profile,
-        Rectangle panelRect,
-        IReadOnlyList<CvRect> rois,
-        System.Drawing.Point statOffset,
-        Color statRowBackground,
-        Rectangle panelChangeProbeRect,
-        ImageSignature[]? previousPanelSignatures,
-        Rectangle selectionProbeRect,
-        ImageSignature beforeSelectionSignature,
-        ScanRuntimeState runtimeState,
-        ScanLog scanLog,
-        System.Drawing.Point clickPoint,
-        System.Drawing.Point? selectionRefreshPoint,
-        int pass,
-        int row,
-        int col,
-        int maxColumns,
-        int? logicalRow,
-        string visibleTopText,
-        string viewportStateText,
-        CancellationToken token,
-        bool postScrollFirstCell,
-        bool sceneAdaptivePanelFloorEligible,
-        bool firstQueuedItem,
-        bool initialSelectionRoundTripReady)
-    {
-        const int maxAttempts = 2;
-        var activePreviousPanelSignatures = previousPanelSignatures;
-        var activeSelectionProbeRect = selectionProbeRect;
-        var activeBeforeSelectionSignature = beforeSelectionSignature;
-        var selectionRoundTripReady = initialSelectionRoundTripReady;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            try
-            {
-                var allowSelectionEvidence = selectionRoundTripReady;
-                return await CaptureStablePanelAsync(window, profile, panelRect, rois, statOffset, statRowBackground, panelChangeProbeRect, activePreviousPanelSignatures, activeSelectionProbeRect, activeBeforeSelectionSignature, runtimeState, scanLog, token, postScrollFirstCell, sceneAdaptivePanelFloorEligible && attempt == 1, allowSelectionEvidence, selectionRoundTripReady);
-            }
-            catch (StalePanelException) when (attempt < maxAttempts && !selectionRoundTripReady)
-            {
-                runtimeState.PanelStability.MarkSafetyFallback();
-                scanLog.WriteEvent("PANEL_STALE_RETRY", $"attempt={attempt}/{maxAttempts - 1}, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}, point={clickPoint}");
-                if (firstQueuedItem)
-                {
-                    scanLog.WriteEvent("FIRST_CELL_REFRESH_REQUIRED", $"attempt={attempt}/{maxAttempts - 1}, reason=stale_panel, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                }
-                await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
-                var refresh = await RefreshSelectionForPanelRetryAsync(window, profile, panelRect, rois, panelChangeProbeRect, scanLog, clickPoint, selectionRefreshPoint, pass, row, col, maxColumns, logicalRow, visibleTopText, viewportStateText, token);
-                if (firstQueuedItem && refresh.RefreshReady)
-                {
-                    scanLog.WriteEvent("FIRST_CELL_REFRESH_READY", $"attempt={attempt}/{maxAttempts - 1}, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                }
-                selectionRoundTripReady = refresh.SelectionRoundTripReady;
-                activePreviousPanelSignatures = refresh.PanelSignatures;
-                activeSelectionProbeRect = refresh.SelectionProbeRect;
-                activeBeforeSelectionSignature = refresh.SelectionSignature;
-            }
-            catch (TimeoutException ex) when (attempt < maxAttempts && !selectionRoundTripReady)
-            {
-                runtimeState.PanelStability.MarkSafetyFallback();
-                scanLog.WriteEvent("PANEL_CAPTURE_RETRY", $"attempt={attempt}/{maxAttempts - 1}, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}, point={clickPoint}, reason={ex.Message}");
-                if (firstQueuedItem)
-                {
-                    scanLog.WriteEvent("FIRST_CELL_REFRESH_REQUIRED", $"attempt={attempt}/{maxAttempts - 1}, reason=capture_timeout, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                }
-                await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
-                var refresh = await RefreshSelectionForPanelRetryAsync(window, profile, panelRect, rois, panelChangeProbeRect, scanLog, clickPoint, selectionRefreshPoint, pass, row, col, maxColumns, logicalRow, visibleTopText, viewportStateText, token);
-                if (firstQueuedItem && refresh.RefreshReady)
-                {
-                    scanLog.WriteEvent("FIRST_CELL_REFRESH_READY", $"attempt={attempt}/{maxAttempts - 1}, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}");
-                }
-                selectionRoundTripReady = refresh.SelectionRoundTripReady;
-                activePreviousPanelSignatures = refresh.PanelSignatures;
-                activeSelectionProbeRect = refresh.SelectionProbeRect;
-                activeBeforeSelectionSignature = refresh.SelectionSignature;
-            }
-            catch (TimeoutException ex)
-            {
-                throw new PanelCellCaptureException(
-                    pass,
-                    row,
-                    col,
-                    maxColumns,
-                    logicalRow,
-                    attempt,
-                    window,
-                    runtimeState.VisualProfileId,
-                    ex);
-            }
-        }
-
-        throw new UnreachableException("Panel capture retry loop exhausted without returning or throwing.");
-    }
-
-    private static async Task<SelectionRefreshCapture> RefreshSelectionForPanelRetryAsync(
-        GameWindow window,
-        ScanProfile profile,
-        Rectangle panelRect,
-        IReadOnlyList<CvRect> rois,
-        Rectangle panelChangeProbeRect,
-        ScanLog scanLog,
-        System.Drawing.Point clickPoint,
-        System.Drawing.Point? selectionRefreshPoint,
-        int pass,
-        int row,
-        int col,
-        int maxColumns,
-        int? logicalRow,
-        string visibleTopText,
-        string viewportStateText,
-        CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        var targetPanelSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
-        ImageSignature[] refreshedPanelSignatures = targetPanelSignatures;
-        var refreshReady = false;
-        var selectionRoundTripReady = false;
-        if (selectionRefreshPoint is { } refreshPoint && refreshPoint != clickPoint)
-        {
-            scanLog.WriteEvent("PANEL_SELECTION_REFRESH", $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, visibleTopLogicalRow={visibleTopText}, state={viewportStateText}, refreshPoint={refreshPoint}, targetPoint={clickPoint}");
-            var targetSelectionProbeRect = SelectionProbeRect(window, clickPoint);
-            window.MoveCursor(refreshPoint);
-            await Task.Delay(Math.Max((int)PanelTargetEvidenceGate.MinimumReliableChangeMilliseconds, profile.LoadPollMs), token);
-            var targetSelectedSignature = CaptureSelectionSignature(targetSelectionProbeRect);
-            window.LeftClickCurrent();
-
-            var maximumWaitMs = SelectionRefreshTiming.ResolveMaximumWaitMilliseconds(profile.LoadTimeoutMs);
-            var pollMs = Math.Max(5, profile.LoadPollMs);
-            ImageSignature[]? latestObservedSignatures = null;
-            ImageSignature? previousObservedTargetSelection = null;
-            var latestTargetSelectionDistance = 0;
-            var result = await SelectionRefreshWaiter.WaitAsync(
-                () =>
-                {
-                    var currentSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
-                    latestObservedSignatures = currentSignatures;
-                    var currentTargetSelection = CaptureSelectionSignature(targetSelectionProbeRect);
-                    latestTargetSelectionDistance = SignatureDistance(targetSelectedSignature, currentTargetSelection);
-                    var changedFromTarget = latestTargetSelectionDistance > PanelChangeTolerance;
-                    var stableWithPrevious = previousObservedTargetSelection is not null
-                        && SignatureDistance(previousObservedTargetSelection.Value, currentTargetSelection) <= ListStableTolerance;
-                    previousObservedTargetSelection = currentTargetSelection;
-                    return new SelectionRefreshObservation(changedFromTarget, stableWithPrevious);
-                },
-                maximumWaitMs,
-                pollMs,
-                token);
-            if (result.Ready && latestObservedSignatures is not null)
-            {
-                refreshReady = true;
-                selectionRoundTripReady = true;
-                refreshedPanelSignatures = latestObservedSignatures;
-                scanLog.WriteEvent(
-                    "PANEL_SELECTION_REFRESH_READY",
-                    $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, elapsedMs={result.ElapsedMilliseconds:F1}, selectionDistance={latestTargetSelectionDistance}, threshold={PanelChangeTolerance}, stableFrames={result.StableFrames}/2, frameCount={result.FrameCount}");
-                scanLog.WriteEvent(
-                    "PANEL_NEIGHBOR_ROUNDTRIP",
-                    $"phase=away_ready, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, elapsedMs={result.ElapsedMilliseconds:F1}, stableFrames={result.StableFrames}/2, refreshPoint={refreshPoint}, targetPoint={clickPoint}");
-            }
-            else
-            {
-                scanLog.WriteEvent(
-                    "PANEL_SELECTION_REFRESH_TIMEOUT",
-                    $"pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, elapsedMs={result.ElapsedMilliseconds:F1}, timeoutMs={maximumWaitMs}, changedFromTarget={result.ChangedFromTarget}, selectionDistance={latestTargetSelectionDistance}, threshold={PanelChangeTolerance}, stableFrames={result.StableFrames}/2, frameCount={result.FrameCount}, baseline=target_snapshot");
-                scanLog.WriteEvent(
-                    "PANEL_NEIGHBOR_ROUNDTRIP",
-                    $"phase=away_failed, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, elapsedMs={result.ElapsedMilliseconds:F1}, changedFromTarget={result.ChangedFromTarget}, stableFrames={result.StableFrames}/2, refreshPoint={refreshPoint}, targetPoint={clickPoint}");
-            }
-        }
-
-        token.ThrowIfCancellationRequested();
-        var refreshedSelectionProbeRect = SelectionProbeRect(window, clickPoint);
-        window.MoveCursor(clickPoint);
-        await Task.Delay(Math.Max((int)PanelTargetEvidenceGate.MinimumReliableChangeMilliseconds, profile.LoadPollMs), token);
-        var refreshedSelectionSignature = CaptureSelectionSignature(refreshedSelectionProbeRect);
-        window.LeftClickCurrent();
-        return new SelectionRefreshCapture(
-            refreshedPanelSignatures,
-            refreshedSelectionProbeRect,
-            refreshedSelectionSignature,
-            refreshReady,
-            selectionRoundTripReady);
-    }
-
-    private static Rectangle ClampRectangle(Rectangle rect, System.Drawing.Size bounds)
-    {
-        var left = Math.Clamp(rect.Left, 0, Math.Max(0, bounds.Width - 1));
-        var top = Math.Clamp(rect.Top, 0, Math.Max(0, bounds.Height - 1));
-        var right = Math.Clamp(rect.Right, left + 1, bounds.Width);
-        var bottom = Math.Clamp(rect.Bottom, top + 1, bounds.Height);
-        return Rectangle.FromLTRB(left, top, right, bottom);
-    }
-
-    private static AdaptivePanelTimingDecision ResolveDefaultPanelTiming(
-        ScanProfile profile,
-        string captureMode,
-        int panelMinAcceptFloorMs = 120,
-        PanelFloorMode panelFloorMode = PanelFloorMode.Static,
-        int sameRowPanelFloorMs = 105,
-        int postScrollPanelFloorMs = 110)
-    {
-        var captureModeMinimum = string.Equals(captureMode, "dxgi", StringComparison.OrdinalIgnoreCase)
-            ? Math.Clamp(panelMinAcceptFloorMs, 90, 120)
-            : PanelCaptureTimingPolicy.GdiSafeMinimumAcceptMilliseconds;
-        return new AdaptivePanelTimingDecision(
-            PanelCaptureTimingPolicy.ResolveSafeMinimumAcceptMilliseconds(
-                profile.PanelChangedMinimumAcceptMs,
-                panelMinAcceptFloorMs,
-                profile.LoadTimeoutMs,
-                captureMode),
-            PanelCaptureTimingPolicy.SafeRequiredStableFrames,
-            0,
-            WarmupComplete: false,
-            AppliedAdaptiveMinimum: false,
-            Reason: "disabled",
-            PanelAcceptMode.Safe,
-            PostScrollPanelAcceptMode.Safe,
-            panelFloorMode,
-            captureModeMinimum,
-            Math.Clamp(sameRowPanelFloorMs, 100, 120),
-            Math.Clamp(postScrollPanelFloorMs, 100, 120),
-            "disabled");
-    }
-
-    private static async Task<PanelCapture> CaptureStablePanelAsync(
-        GameWindow window,
-        ScanProfile profile,
-        Rectangle panelRect,
-        IReadOnlyList<CvRect> rois,
-        System.Drawing.Point statOffset,
-        Color statRowBackground,
-        Rectangle panelChangeProbeRect,
-        ImageSignature[]? previousPanelSignatures,
-        Rectangle selectionProbeRect,
-        ImageSignature beforeSelectionSignature,
-        ScanRuntimeState runtimeState,
-        ScanLog scanLog,
-        CancellationToken token,
-        bool postScrollFirstCell,
-        bool sceneAdaptivePanelFloorEligible,
-        bool allowSelectionOnlyFallback,
-        bool selectionRoundTripReady,
-        int? timeoutOverrideMs = null)
-    {
-        var timeout = TimeSpan.FromMilliseconds(Math.Clamp(timeoutOverrideMs ?? profile.LoadTimeoutMs, 1, profile.LoadTimeoutMs));
-        var interval = TimeSpan.FromMilliseconds(PanelCaptureTimingPolicy.ResolvePollDelayMilliseconds(
-            Math.Max(5, profile.LoadPollMs),
-            window.ActiveFrameBackend));
-        var panelAcceptMode = runtimeState.PanelProbeHealth.ForceSafe || runtimeState.ProfileHealth.ForceSafePanel
-            ? PanelAcceptMode.Safe
-            : runtimeState.PanelAcceptMode;
-        var postScrollPanelAcceptMode = runtimeState.PanelProbeHealth.ForceSafe || runtimeState.ProfileHealth.ForceSafePanel
-            ? PostScrollPanelAcceptMode.Safe
-            : runtimeState.PostScrollPanelAcceptMode;
-        var panelTiming = runtimeState.AdaptiveTiming?.ResolvePanelTiming(
-                profile,
-                window.ActiveCaptureMode,
-                panelAcceptMode,
-                postScrollFirstCell,
-                postScrollPanelAcceptMode,
-                runtimeState.PanelMinAcceptFloorMs,
-                runtimeState.PanelFloorMode,
-                sceneAdaptivePanelFloorEligible,
-                runtimeState.SameRowPanelMinAcceptFloorMs,
-                runtimeState.PostScrollPanelMinAcceptFloorMs)
-            ?? ResolveDefaultPanelTiming(profile, window.ActiveCaptureMode, runtimeState.PanelMinAcceptFloorMs, runtimeState.PanelFloorMode, runtimeState.SameRowPanelMinAcceptFloorMs, runtimeState.PostScrollPanelMinAcceptFloorMs);
-        if (postScrollFirstCell && panelTiming.EffectivePostScrollPanelAcceptMode == PostScrollPanelAcceptMode.Safe)
-        {
-            panelTiming = ResolveDefaultPanelTiming(profile, window.ActiveCaptureMode, runtimeState.PanelMinAcceptFloorMs, runtimeState.PanelFloorMode, runtimeState.SameRowPanelMinAcceptFloorMs, runtimeState.PostScrollPanelMinAcceptFloorMs);
-        }
-        var stabilityDecision = runtimeState.PanelStability.Resolve();
-        var settleDelay = Math.Clamp(profile.PanelSettleDelayMs, Math.Max(1, profile.MinPanelSettleDelayMs), 180);
-        var changedMinimumAcceptMs = panelTiming.MinimumAcceptMilliseconds;
-        var panelFloorReason = panelTiming.PanelFloorReason;
-        var quickMinimumAcceptMs = string.Equals(window.ActiveCaptureMode, "dxgi", StringComparison.OrdinalIgnoreCase)
-            ? Math.Min(changedMinimumAcceptMs, 90)
-            : Math.Min(changedMinimumAcceptMs, 60);
-        var requiredStableFrames = panelTiming.RequiredStableFrames;
-        await Task.Delay(settleDelay, token);
-
-        var start = DateTime.UtcNow;
-        var roiCompleteFrames = 0;
-        var probeScreenRect = PanelProbeScreenRect(panelRect, panelChangeProbeRect);
-        var probeCaptureRects = BuildPanelChangeProbeRectsForProbe(probeScreenRect, panelRect, rois);
-        var fullPanelProbeRects = TranslateProbeRectsToPanel(probeCaptureRects, probeScreenRect, panelRect);
-        var stableProbeRects = stabilityDecision.Source == PanelStabilitySource.TextCore
-            ? Array.Empty<Rectangle>()
-            : BuildPanelStableProbeRects(panelRect, rois);
-        const bool measureTextCoreStability = true;
-        var textCoreStableProbeRects = measureTextCoreStability
-            ? BuildTextCoreStableProbeRects(panelRect, rois)
-            : Array.Empty<Rectangle>();
-        var initialGate = PanelCaptureGate.Initialize(previousPanelSignatures is not null);
-        var sawPanelChange = initialGate.SawPanelChange;
-        var panelChangedFromBaseline = false;
-        var selectionChanged = initialGate.SelectionChanged;
-        var selectionAttestedPanel = false;
-        var selectionEvidenceGate = new PanelTargetEvidenceGate();
-        ImageSignature? previousSelectionSignature = null;
-        var selectionObservedFrame = -1;
-        var selectionStableForObservedFrame = false;
-        var targetEvidenceLogged = false;
-        ImageSignature[]? previousStableProbeSignatures = null;
-        ImageSignature[]? previousTextCoreStableProbeSignatures = null;
-        var stableProbeFrames = 0;
-        var textCoreStableProbeFrames = 0;
-        var weakPanelChange = false;
-        var weakPanelChangeDistance = 0;
-        var frameCount = 0;
-        var captureMilliseconds = 0.0;
-        var signatureMilliseconds = 0.0;
-        var visibleRoiMilliseconds = 0.0;
-        var frameLoopMilliseconds = 0.0;
-        var frameToBitmapMilliseconds = 0.0;
-        var bitmapCreatedCount = 0;
-        double? changeMilliseconds = initialGate.ChangeMilliseconds;
-        double? weakPanelChangeMilliseconds = null;
-        double? selectionChangeMilliseconds = null;
-        double? fullRoiMilliseconds = null;
-        double? stableMilliseconds = null;
-        double? textCoreStableMilliseconds = null;
-        var acceptReason = "changed_stable_full_roi";
-        var acceptGateReason = "waiting_for_panel_change";
-        var lastVisibleCount = 0;
-        var lastReadableRoiCount = -1;
-        var roiKeys = profile.OrderedRoiKeys();
-        var lastRoiVisibility = new VisibleRoiEvaluation(0, roiKeys.FirstOrDefault(), null, false, "not_sampled");
-        var quickRejectReason = runtimeState.QuickPanelAcceptEnabled ? "waiting_for_panel_change" : "disabled";
-        var unchangedFallbackDelay = TimeSpan.FromMilliseconds(Math.Clamp(
-            profile.PanelUnchangedFallbackMs,
-            Math.Max(1, profile.MinPanelUnchangedFallbackMs),
-            profile.LoadTimeoutMs));
-        var useProbeOnlyBeforeChange = true;
-
-        bool ObserveSelectionChange(double elapsed)
-        {
-            if (selectionEvidenceGate.Stable)
-            {
-                return true;
-            }
-
-            if (selectionObservedFrame == frameCount)
-            {
-                return selectionStableForObservedFrame;
-            }
-
-            var currentSelectionSignature = CaptureSelectionSignature(selectionProbeRect);
-            var changed = SignatureDistance(beforeSelectionSignature, currentSelectionSignature) > PanelChangeTolerance;
-            var stableWithPrevious = previousSelectionSignature is not null
-                && SignatureDistance(previousSelectionSignature.Value, currentSelectionSignature) <= ListStableTolerance;
-            previousSelectionSignature = currentSelectionSignature;
-            var stable = selectionEvidenceGate.Observe(changed, stableWithPrevious, elapsed);
-            selectionObservedFrame = frameCount;
-            selectionStableForObservedFrame = stable;
-            selectionChanged = selectionEvidenceGate.Changed;
-            selectionChangeMilliseconds = selectionEvidenceGate.ChangeMilliseconds;
-            return stable;
-        }
-
-        bool PromoteSelectionChange(double elapsed, out string blockedReason)
-        {
-            blockedReason = "";
-            if (!ObserveSelectionChange(elapsed))
-            {
-                return false;
-            }
-
-            if (!selectionEvidenceGate.CanPromote(
-                    allowSelectionOnlyFallback,
-                    postScrollFirstCell,
-                    selectionRoundTripReady,
-                    out blockedReason))
-            {
-                return false;
-            }
-
-            selectionAttestedPanel = true;
-            sawPanelChange = true;
-            panelChangedFromBaseline = true;
-            acceptReason = selectionRoundTripReady
-                ? "neighbor_roundtrip_stable_full_roi"
-                : "selection_changed_stable_full_roi";
-            blockedReason = "";
-            if (!targetEvidenceLogged)
-            {
-                targetEvidenceLogged = true;
-                scanLog.WriteEvent(
-                    "PANEL_TARGET_EVIDENCE",
-                    $"evidence={(selectionRoundTripReady ? "neighbor_roundtrip" : "selection_change")}, elapsedMs={elapsed:F1}, selectionChangeMs={FormatOptionalMs(selectionChangeMilliseconds)}, selectionStableFrames={selectionEvidenceGate.StableFrames}/{PanelTargetEvidenceGate.RequiredStableFrames}, weakPanelChange={weakPanelChange}, weakPanelChangeDistance={weakPanelChangeDistance}, postScrollFirstCell={postScrollFirstCell}");
-                if (selectionRoundTripReady)
-                {
-                    scanLog.WriteEvent(
-                        "PANEL_NEIGHBOR_ROUNDTRIP",
-                        $"phase=target_ready, elapsedMs={elapsed:F1}, selectionChangeMs={FormatOptionalMs(selectionChangeMilliseconds)}, selectionStableFrames={selectionEvidenceGate.StableFrames}/{PanelTargetEvidenceGate.RequiredStableFrames}, postScrollFirstCell={postScrollFirstCell}");
-                }
-            }
-
-            return true;
-        }
-
-        void WriteSelectionOnlyBlocked(string reason, double elapsed)
-        {
-            scanLog.WriteEvent(
-                "PANEL_SELECTION_ONLY_BLOCKED",
-                $"selection_only_blocked_reason={reason}, post_scroll_panel_change_required={postScrollFirstCell}, elapsedMs={elapsed:F1}, selectionChangeMs={FormatOptionalMs(selectionChangeMilliseconds)}, allowSelectionOnlyFallback={allowSelectionOnlyFallback}");
-        }
-
-        void WriteWeakPanelChangeBlocked(string reason, double elapsed)
-        {
-            scanLog.WriteEvent(
-                "PANEL_WEAK_CHANGE_BLOCKED",
-                $"weak_panel_change_blocked_reason={reason}, weakPanelChangeMs={FormatOptionalMs(weakPanelChangeMilliseconds)}, weakPanelChangeDistance={weakPanelChangeDistance}, strongTolerance={PanelStrongChangeTolerance}, elapsedMs={elapsed:F1}, selectionChangeMs={FormatOptionalMs(selectionChangeMilliseconds)}");
-        }
-
-        while (DateTime.UtcNow - start < timeout)
-        {
-            token.ThrowIfCancellationRequested();
-            var frameLoop = Stopwatch.StartNew();
-            var elapsedMilliseconds = (DateTime.UtcNow - start).TotalMilliseconds;
-
-            if (useProbeOnlyBeforeChange && !sawPanelChange && previousPanelSignatures is not null)
-            {
-                frameCount++;
-                var probeCaptureWatch = Stopwatch.StartNew();
-                using var probeImage = window.CaptureFrame(probeScreenRect);
-                probeCaptureWatch.Stop();
-                captureMilliseconds += probeCaptureWatch.Elapsed.TotalMilliseconds;
-
-                var probeSignatureWatch = Stopwatch.StartNew();
-                var probeSignatures = CreateSignatures(probeImage, probeCaptureRects);
-                var probeChangeDistance = ProbeChangeDistance(previousPanelSignatures, probeSignatures);
-                panelChangedFromBaseline = PanelCaptureGate.IsStrongChangeCurrentFrame(
-                    probeChangeDistance,
-                    elapsedMilliseconds,
-                    PanelStrongChangeTolerance,
-                    MinReliablePanelChangeMs);
-                if (panelChangedFromBaseline)
-                {
-                    sawPanelChange = true;
-                    changeMilliseconds ??= elapsedMilliseconds;
-                    quickRejectReason = runtimeState.QuickPanelAcceptEnabled ? "waiting_for_roi" : quickRejectReason;
-                }
-                else if (probeChangeDistance > PanelChangeTolerance)
-                {
-                    weakPanelChange = true;
-                    weakPanelChangeDistance = Math.Max(weakPanelChangeDistance, probeChangeDistance);
-                    weakPanelChangeMilliseconds ??= elapsedMilliseconds;
-                    ObserveSelectionChange(elapsedMilliseconds);
-                    quickRejectReason = runtimeState.QuickPanelAcceptEnabled ? "waiting_for_strong_panel_change" : quickRejectReason;
-                }
-                probeSignatureWatch.Stop();
-                signatureMilliseconds += probeSignatureWatch.Elapsed.TotalMilliseconds;
-
-                if (!sawPanelChange)
-                {
-                    ObserveSelectionChange(elapsedMilliseconds);
-                    if (DateTime.UtcNow - start >= unchangedFallbackDelay)
-                    {
-                        if (!PromoteSelectionChange(elapsedMilliseconds, out var blockedReason))
-                        {
-                            if (!string.IsNullOrWhiteSpace(blockedReason))
-                            {
-                                WriteSelectionOnlyBlocked(blockedReason, elapsedMilliseconds);
-                            }
-
-                            if (weakPanelChange)
-                            {
-                                WriteWeakPanelChangeBlocked(blockedReason.Length == 0 ? "no_selection_change" : blockedReason, elapsedMilliseconds);
-                            }
-
-                            scanLog.Write("Panel probes stayed unchanged past fallback delay; refusing to capture stale detail panel.");
-                            throw new StalePanelException("详情面板未检测到变化，已拒绝复用旧面板。");
-                        }
-                    }
-
-                    if (!sawPanelChange)
-                    {
-                        frameLoop.Stop();
-                        frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
-                        await Task.Delay(interval, token);
-                        continue;
-                    }
-                }
-            }
-
-            frameCount++;
-            var captureWatch = Stopwatch.StartNew();
-            using var image = window.CaptureFrame(panelRect);
-            captureWatch.Stop();
-            captureMilliseconds += captureWatch.Elapsed.TotalMilliseconds;
-            elapsedMilliseconds = (DateTime.UtcNow - start).TotalMilliseconds;
-
-            var signatureWatch = Stopwatch.StartNew();
-            ImageSignature[]? changeProbeSignatures = null;
-            if (!sawPanelChange && previousPanelSignatures is not null)
-            {
-                changeProbeSignatures = CreateSignatures(image, fullPanelProbeRects);
-                var fullPanelChangeDistance = ProbeChangeDistance(previousPanelSignatures, changeProbeSignatures);
-                var strongPanelChange = PanelCaptureGate.LatchStrongChange(
-                    panelChangedFromBaseline,
-                    fullPanelChangeDistance,
-                    elapsedMilliseconds,
-                    PanelStrongChangeTolerance,
-                    MinReliablePanelChangeMs);
-                if (strongPanelChange)
-                {
-                    sawPanelChange = true;
-                    panelChangedFromBaseline = true;
-                    changeMilliseconds ??= elapsedMilliseconds;
-                }
-                else if (fullPanelChangeDistance > PanelChangeTolerance)
-                {
-                    weakPanelChange = true;
-                    weakPanelChangeDistance = Math.Max(weakPanelChangeDistance, fullPanelChangeDistance);
-                    weakPanelChangeMilliseconds ??= elapsedMilliseconds;
-                    ObserveSelectionChange(elapsedMilliseconds);
-                }
-            }
-
-            if (stableProbeRects.Length > 0)
-            {
-                var stableProbeSignatures = CreateSignatures(image, stableProbeRects);
-                stableProbeFrames = previousStableProbeSignatures is not null
-                    && AreProbesStable(previousStableProbeSignatures, stableProbeSignatures)
-                        ? stableProbeFrames + 1
-                        : 0;
-                previousStableProbeSignatures = stableProbeSignatures;
-                if (stableProbeFrames >= requiredStableFrames)
-                {
-                    stableMilliseconds ??= elapsedMilliseconds;
-                }
-            }
-
-            if (measureTextCoreStability)
-            {
-                var textCoreStableProbeSignatures = CreateSignatures(image, textCoreStableProbeRects);
-                textCoreStableProbeFrames = previousTextCoreStableProbeSignatures is not null
-                    && AreProbesStable(previousTextCoreStableProbeSignatures, textCoreStableProbeSignatures)
-                        ? textCoreStableProbeFrames + 1
-                        : 0;
-                previousTextCoreStableProbeSignatures = textCoreStableProbeSignatures;
-                if (textCoreStableProbeFrames >= requiredStableFrames)
-                {
-                    textCoreStableMilliseconds ??= elapsedMilliseconds;
-                    if (stabilityDecision.Source == PanelStabilitySource.TextCore)
-                    {
-                        stableMilliseconds ??= elapsedMilliseconds;
-                    }
-                }
-            }
-            ObserveSelectionChange(elapsedMilliseconds);
-            signatureWatch.Stop();
-            signatureMilliseconds += signatureWatch.Elapsed.TotalMilliseconds;
-
-            ImageSignature[] EnsureCurrentChangeProbeSignatures()
-            {
-                if (changeProbeSignatures is not null)
-                {
-                    return changeProbeSignatures;
-                }
-
-                var baselineWatch = Stopwatch.StartNew();
-                changeProbeSignatures = CreateSignatures(image, fullPanelProbeRects);
-                baselineWatch.Stop();
-                signatureMilliseconds += baselineWatch.Elapsed.TotalMilliseconds;
-                return changeProbeSignatures;
-            }
-
-            var visibleWatch = Stopwatch.StartNew();
-            var roiVisibility = EvaluateVisibleRois(
-                image,
-                rois,
-                roiKeys,
-                statOffset,
-                (profile.VisualProbes ?? new VisualProbeOptions()).RowPresence ?? new RowPresenceProbePolicy());
-            var visibleCount = roiVisibility.Count;
-            lastVisibleCount = visibleCount;
-            lastRoiVisibility = roiVisibility;
-            visibleWatch.Stop();
-            visibleRoiMilliseconds += visibleWatch.Elapsed.TotalMilliseconds;
-            if (roiVisibility.ValidBoundary)
-            {
-                roiCompleteFrames = lastReadableRoiCount == visibleCount
-                    ? roiCompleteFrames + 1
-                    : 1;
-                lastReadableRoiCount = visibleCount;
-                var requiredLayoutFrames = RequiredRoiBoundaryFrames(visibleCount, rois.Count, requiredStableFrames);
-                if (roiCompleteFrames >= requiredLayoutFrames)
-                {
-                    fullRoiMilliseconds ??= elapsedMilliseconds;
-                }
-            }
-            else
-            {
-                roiCompleteFrames = 0;
-                lastReadableRoiCount = -1;
-            }
-
-            if (visibleCount > 0)
-            {
-                var requiredRoiCompleteFrames = RequiredRoiBoundaryFrames(visibleCount, rois.Count, requiredStableFrames);
-                var panelReadable = roiVisibility.ValidBoundary && roiCompleteFrames >= requiredRoiCompleteFrames;
-                var fullPanelReadable = visibleCount == rois.Count && panelReadable;
-                var panelSelectedStableFrames = textCoreStableProbeFrames;
-                var adaptiveEarlyEvidence = panelTiming.EffectivePanelAcceptMode == PanelAcceptMode.AdaptiveEarlyFullRoi
-                    && !selectionAttestedPanel;
-                var effectiveRequiredStableFrames = adaptiveEarlyEvidence
-                    ? 1
-                    : requiredStableFrames;
-                var selectedStableFrames = adaptiveEarlyEvidence
-                    ? roiCompleteFrames
-                    : panelSelectedStableFrames;
-                var stableEnough = selectedStableFrames >= effectiveRequiredStableFrames
-                    && selectionEvidenceGate.Stable;
-                var roiEnough = panelReadable;
-                acceptGateReason = !panelChangedFromBaseline
-                    ? "waiting_for_panel_change"
-                    : !selectionEvidenceGate.Stable
-                        ? "waiting_for_target_selection_stability"
-                        : !roiVisibility.ValidBoundary
-                        ? roiVisibility.InvalidReason
-                        : roiCompleteFrames < requiredRoiCompleteFrames
-                            ? "waiting_for_variable_roi_stability"
-                            : !stableEnough
-                                ? "waiting_for_stable_frame"
-                                : elapsedMilliseconds < changedMinimumAcceptMs
-                                    ? "before_min_accept"
-                                    : "ready";
-                if (runtimeState.QuickPanelAcceptEnabled
-                    && !selectionAttestedPanel
-                    && panelTiming.WarmupComplete
-                    && previousPanelSignatures is not null
-                    && fullPanelReadable
-                    && panelChangedFromBaseline)
-                {
-                    if (selectedStableFrames >= 1 && elapsedMilliseconds >= quickMinimumAcceptMs)
-                    {
-                        var acceptedProbeSignatures = EnsureCurrentChangeProbeSignatures();
-                        var bitmapWatch = Stopwatch.StartNew();
-                        var acceptedImage = image.ToBitmap();
-                        bitmapWatch.Stop();
-                        frameToBitmapMilliseconds += bitmapWatch.Elapsed.TotalMilliseconds;
-                        bitmapCreatedCount++;
-                        frameLoop.Stop();
-                        frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
-                        acceptReason = "quick_changed_stable_full_roi";
-                        var waitMilliseconds = (DateTime.UtcNow - start).TotalMilliseconds;
-                        return new PanelCapture(acceptedImage, visibleCount, waitMilliseconds, usedFallback: false, acceptedProbeSignatures, frameCount, changeMilliseconds, selectionChangeMilliseconds, fullRoiMilliseconds, stableMilliseconds, textCoreStableMilliseconds, stabilityDecision.SourceName, stabilityDecision.Reason, captureMilliseconds, signatureMilliseconds, visibleRoiMilliseconds, frameLoopMilliseconds, frameToBitmapMilliseconds, bitmapCreatedCount, changedMinimumAcceptMs, requiredStableFrames, panelTiming.SampleCount, panelTiming.Reason, acceptReason, quickAccept: true, quickRejectReason: "accepted", panelTiming.EffectivePanelAcceptMode, panelTiming.EffectivePostScrollPanelAcceptMode, panelTiming.PanelFloorMode, panelTiming.PanelMinAcceptFloorMs, panelTiming.SameRowPanelFloorMs, panelTiming.PostScrollPanelFloorMs, panelFloorReason, CalculateFloorWaitLimitedMilliseconds(changedMinimumAcceptMs, changeMilliseconds, fullRoiMilliseconds, stableMilliseconds), waitMilliseconds - changedMinimumAcceptMs, roiCompleteFrames, selectedStableFrames, selectionEvidenceGate.StableFrames, TargetVerificationKind.ChangedText, "quick_ready");
-                    }
-
-                    quickRejectReason = selectedStableFrames < 1 ? "waiting_for_stable_frame" : "before_quick_min_accept";
-                }
-                else if (runtimeState.QuickPanelAcceptEnabled)
-                {
-                    quickRejectReason = !panelTiming.WarmupComplete
-                        ? "before_warmup_complete"
-                        : panelChangedFromBaseline
-                            ? visibleCount == rois.Count ? "waiting_for_full_roi" : "variable_roi_requires_stability"
-                            : "waiting_for_panel_change";
-                }
-
-                if (roiEnough
-                    && panelChangedFromBaseline
-                    && elapsedMilliseconds >= changedMinimumAcceptMs
-                    && stableEnough)
-                {
-                    var acceptedProbeSignatures = EnsureCurrentChangeProbeSignatures();
-                    var bitmapWatch = Stopwatch.StartNew();
-                    var acceptedImage = image.ToBitmap();
-                    bitmapWatch.Stop();
-                    frameToBitmapMilliseconds += bitmapWatch.Elapsed.TotalMilliseconds;
-                    bitmapCreatedCount++;
-                    frameLoop.Stop();
-                    frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
-                    var finalAcceptReason = stabilityDecision.Source == PanelStabilitySource.TextCore
-                        ? acceptReason.Replace("stable", "text_core_stable", StringComparison.Ordinal)
-                        : acceptReason;
-                    if (adaptiveEarlyEvidence)
-                    {
-                        finalAcceptReason = panelTiming.EffectivePostScrollPanelAcceptMode == PostScrollPanelAcceptMode.AdaptiveAfterScroll
-                            ? "adaptive_after_scroll"
-                            : "adaptive_early_full_roi";
-                    }
-
-                    var waitMilliseconds = (DateTime.UtcNow - start).TotalMilliseconds;
-                    var targetVerificationKind = selectionAttestedPanel
-                        ? TargetVerificationKind.IdenticalNeighborRoundTrip
-                        : TargetVerificationKind.ChangedText;
-                    return new PanelCapture(acceptedImage, visibleCount, waitMilliseconds, usedFallback: false, acceptedProbeSignatures, frameCount, changeMilliseconds, selectionChangeMilliseconds, fullRoiMilliseconds, stableMilliseconds, textCoreStableMilliseconds, stabilityDecision.SourceName, stabilityDecision.Reason, captureMilliseconds, signatureMilliseconds, visibleRoiMilliseconds, frameLoopMilliseconds, frameToBitmapMilliseconds, bitmapCreatedCount, changedMinimumAcceptMs, requiredStableFrames, panelTiming.SampleCount, panelTiming.Reason, finalAcceptReason, quickAccept: false, quickRejectReason, panelTiming.EffectivePanelAcceptMode, panelTiming.EffectivePostScrollPanelAcceptMode, panelTiming.PanelFloorMode, panelTiming.PanelMinAcceptFloorMs, panelTiming.SameRowPanelFloorMs, panelTiming.PostScrollPanelFloorMs, panelFloorReason, CalculateFloorWaitLimitedMilliseconds(changedMinimumAcceptMs, changeMilliseconds, fullRoiMilliseconds, stableMilliseconds), waitMilliseconds - changedMinimumAcceptMs, roiCompleteFrames, selectedStableFrames, selectionEvidenceGate.StableFrames, targetVerificationKind, acceptGateReason);
-                }
-
-                var unchangedStableFrames = stabilityDecision.Source == PanelStabilitySource.TextCore
-                    ? textCoreStableProbeFrames
-                    : stableProbeFrames;
-                if (panelReadable && !panelChangedFromBaseline && unchangedStableFrames >= requiredStableFrames && DateTime.UtcNow - start >= unchangedFallbackDelay)
-                {
-                    if (!PromoteSelectionChange(elapsedMilliseconds, out var blockedReason))
-                    {
-                        if (!string.IsNullOrWhiteSpace(blockedReason))
-                        {
-                            WriteSelectionOnlyBlocked(blockedReason, elapsedMilliseconds);
-                        }
-
-                        if (weakPanelChange)
-                        {
-                            WriteWeakPanelChangeBlocked(blockedReason.Length == 0 ? "no_selection_change" : blockedReason, elapsedMilliseconds);
-                        }
-
-                        scanLog.Write("Panel probes stayed unchanged past fallback delay; refusing to capture stale detail panel.");
-                        throw new StalePanelException("详情面板未检测到变化，已拒绝复用旧面板。");
-                    }
-                }
-            }
-            else
-            {
-                roiCompleteFrames = 0;
-            }
-
-            frameLoop.Stop();
-            frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
-            await Task.Delay(interval, token);
-        }
-
-        var timeoutException = new PanelCaptureTimeoutException(
-            lastVisibleCount,
-            rois.Count,
-            lastRoiVisibility.FirstMissingRoi,
-            lastRoiVisibility.FirstMissingProbe,
-            acceptGateReason,
-            sawPanelChange,
-            selectionChanged,
-            Math.Max(stableProbeFrames, textCoreStableProbeFrames),
-            requiredStableFrames,
-            frameCount);
-        scanLog.WriteEvent(
-            "PANEL_CAPTURE_TIMEOUT",
-            $"visibleRois={timeoutException.VisibleRois}/{timeoutException.TotalRois}, firstMissingRoi={timeoutException.FirstMissingRoi ?? "none"}, referenceLuma={FormatOptionalInt(timeoutException.ReferenceLuma)}, candidateLuma={FormatOptionalInt(timeoutException.CandidateLuma)}, lumaDelta={FormatOptionalInt(timeoutException.LumaDelta)}, allowedLumaDelta={FormatOptionalInt(timeoutException.AllowedLumaDelta)}, edgeDensityPermille={FormatOptionalInt(timeoutException.EdgeDensityPermille)}, minimumEdgeDensityPermille={FormatOptionalInt(timeoutException.MinimumEdgeDensityPermille)}, acceptGateReason={timeoutException.AcceptGateReason}, sawPanelChange={timeoutException.SawPanelChange}, selectionChanged={timeoutException.SelectionChanged}, stableFrames={timeoutException.StableFrames}/{timeoutException.RequiredStableFrames}, frameCount={timeoutException.FrameCount}, captureMode={window.ActiveCaptureMode}");
-        throw timeoutException;
-    }
-
-    private static CvRect[] BuildRois(GameWindow window, ScanProfile profile, Rectangle panelRect)
-    {
-        return profile.OrderedRoiKeys()
-            .Select(key =>
-            {
-                var rect = window.ToScreenRectangle(profile.Rectangle(key));
-                return new CvRect(rect.X - panelRect.X, rect.Y - panelRect.Y, rect.Width, rect.Height);
-            })
-            .ToArray();
-    }
-
-    internal sealed record VisibleRoiEvaluation(
-        int Count,
-        string? FirstMissingRoi,
-        RowPresenceProbeResult? FirstMissingProbe,
-        bool ValidBoundary,
-        string InvalidReason);
-
-    internal static VisibleRoiEvaluation EvaluateVariableRoiLayout(
-        IReadOnlyList<bool> presence,
-        IReadOnlyList<string> roiKeys,
-        IReadOnlyList<RowPresenceProbeResult?>? probes = null)
-    {
-        const int requiredCoreRois = 4;
-        if (presence.Count < requiredCoreRois || roiKeys.Count != presence.Count)
-        {
-            return new VisibleRoiEvaluation(0, roiKeys.FirstOrDefault(), null, false, "invalid_roi_layout");
-        }
-
-        for (var index = 0; index < requiredCoreRois; index++)
-        {
-            if (!presence[index])
-            {
-                return new VisibleRoiEvaluation(
-                    index,
-                    roiKeys[index],
-                    probes?.ElementAtOrDefault(index),
-                    false,
-                    "required_core_missing");
-            }
-        }
-
-        var readableCount = requiredCoreRois;
-        var boundaryFound = false;
-        string? firstMissing = null;
-        RowPresenceProbeResult? firstMissingProbe = null;
-        for (var index = requiredCoreRois; index + 1 < presence.Count; index += 2)
-        {
-            var namePresent = presence[index];
-            var valuePresent = presence[index + 1];
-            if (namePresent != valuePresent)
-            {
-                var missingIndex = namePresent ? index + 1 : index;
-                return new VisibleRoiEvaluation(
-                    readableCount,
-                    roiKeys[missingIndex],
-                    probes?.ElementAtOrDefault(missingIndex),
-                    false,
-                    "incomplete_substat_pair");
-            }
-
-            if (!namePresent)
-            {
-                boundaryFound = true;
-                firstMissing ??= roiKeys[index];
-                firstMissingProbe ??= probes?.ElementAtOrDefault(index);
-                continue;
-            }
-
-            if (boundaryFound)
-            {
-                return new VisibleRoiEvaluation(
-                    readableCount,
-                    firstMissing,
-                    firstMissingProbe,
-                    false,
-                    "substat_gap");
-            }
-
-            readableCount += 2;
-        }
-
-        return new VisibleRoiEvaluation(readableCount, firstMissing, firstMissingProbe, true, "");
-    }
-
-    internal static int RequiredRoiBoundaryFrames(int visibleCount, int totalCount, int configuredStableFrames) =>
-        visibleCount == totalCount ? 1 : Math.Max(3, configuredStableFrames);
-
-    private static VisibleRoiEvaluation EvaluateVisibleRois(
-        Bitmap image,
-        IReadOnlyList<CvRect> rois,
-        IReadOnlyList<string> roiKeys,
-        System.Drawing.Point statOffset,
-        RowPresenceProbePolicy policy)
-    {
-        var referenceRoi = rois.Count > 2 ? rois[2] : rois[0];
-        var presence = new bool[rois.Count];
-        var probes = new RowPresenceProbeResult?[rois.Count];
-        for (var index = 0; index < rois.Count; index++)
-        {
-            RowPresenceProbeResult? probe = index <= 3
-                ? null
-                : VisualProbeEvaluator.EvaluateRelativeTextRowPresence(image, referenceRoi, rois[index], statOffset, policy);
-            probes[index] = probe;
-            presence[index] = probe is null || probe.Value.Present;
-        }
-
-        return EvaluateVariableRoiLayout(presence, roiKeys, probes);
-    }
-
-    private static VisibleRoiEvaluation EvaluateVisibleRois(
-        CapturedFrame image,
-        IReadOnlyList<CvRect> rois,
-        IReadOnlyList<string> roiKeys,
-        System.Drawing.Point statOffset,
-        RowPresenceProbePolicy policy)
-    {
-        var referenceRoi = rois.Count > 2 ? rois[2] : rois[0];
-        var presence = new bool[rois.Count];
-        var probes = new RowPresenceProbeResult?[rois.Count];
-        for (var index = 0; index < rois.Count; index++)
-        {
-            RowPresenceProbeResult? probe = index <= 3
-                ? null
-                : VisualProbeEvaluator.EvaluateRelativeTextRowPresence(image, referenceRoi, rois[index], statOffset, policy);
-            probes[index] = probe;
-            presence[index] = probe is null || probe.Value.Present;
-        }
-
-        return EvaluateVariableRoiLayout(presence, roiKeys, probes);
+        log.WriteEvent("OCR_CONSUMER_DONE", $"queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}");
+        return failure;
     }
 
     private Task[] StartOcrWorkers(
@@ -5092,21 +3264,34 @@ public sealed partial class ScanController
             .ToArray();
     }
 
-    private static double CalculateFloorWaitLimitedMilliseconds(
-        int minimumAcceptMilliseconds,
-        double? changeMilliseconds,
-        double? fullRoiMilliseconds,
-        double? stableMilliseconds)
+    internal sealed class OcrWorkerEngine(int threads) : IDisposable
     {
-        var readyMilliseconds = new[] { changeMilliseconds, fullRoiMilliseconds, stableMilliseconds }
-            .Where(value => value is > 0)
-            .Select(value => value!.Value)
-            .DefaultIfEmpty(0)
-            .Max();
-        return Math.Max(0, minimumAcceptMilliseconds - readyMilliseconds);
+        public PaddleOcrRecognizer Recognizer { get; private set; } = Create(threads);
+        private static PaddleOcrRecognizer Create(int count) => new(AppPaths.ModelFile, AppPaths.CharacterDictFile, count);
+        public PaddleOcrRecognizer Rebuild()
+        {
+            var next = Create(threads);
+            Recognizer.Dispose();
+            return Recognizer = next;
+        }
+        public void Dispose() => Recognizer.Dispose();
     }
 
-    private void ConsumeOcrWorker(
+    private static readonly Lazy<StatRules> StopRules = new(() => WikiData.Load().StatRules);
+
+    internal static OcrWorkResult ConfirmLevelStop(DiscCapture capture, IReadOnlyList<OcrResult> text,
+        DriveDiscLevel level, OcrResult check, StatRules? rules = null)
+    {
+        if (level.Current >= 15 || !level.Matches(capture.Rarity) || check.Score < .85f
+            || text.Count < 2 || DriveDiscLevel.Parse(text[1].Text) != level
+            || DriveDiscLevel.Parse(check.Text) != level
+            || DriveDiscCleaner.ConflictsWithLevel(text, capture.Rarity, level, rules ?? StopRules.Value))
+            throw new InvalidDataException("非满级停止前复核不一致。");
+        return new OcrWorkResult(capture.Index, null, capture.TargetVerificationKind,
+            BuildOcrDetail(capture, text), null, capture.Position, StopLevel: level, StopOrdinal: capture.ExpectedOrdinal);
+    }
+
+    internal void ConsumeOcrWorker(
         BlockingCollection<DiscCapture> queue,
         BlockingCollection<OcrWorkResult> ocrResults,
         string outputDir,
@@ -5122,129 +3307,182 @@ public sealed partial class ScanController
         FastOcrAssistRecorder? fastOcrAssistRecorder,
         bool normalizedRetryEnabled)
     {
-        using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, ocrIntraOpThreads);
+        using var engine = new OcrWorkerEngine(ocrIntraOpThreads);
+        int healthEpoch = 0;
         var cleaner = new DriveDiscCleaner(_wikiData);
         scanLog.Write($"OCR worker {workerId} started. IntraOpThreads={ocrIntraOpThreads}.");
         while (TryTakeBatch(queue, options.OcrBatchSize, out var batch))
         {
             try
             {
-                if (Volatile.Read(ref counters.StopAfterIndex) > 0)
+                if (counters.StopOcr)
                 {
                     scanLog.Write($"OCR worker {workerId} discarded batch after stop signal. BatchSize={batch.Count}.");
                     break;
                 }
 
-                var bitmapInputSw = Stopwatch.StartNew();
+                var requested = Volatile.Read(ref counters.HealthEpoch);
+                var checkHealth = requested != healthEpoch;
+                healthEpoch = requested;
+                var recognizer = engine.Recognizer;
+                var inputWatch = Stopwatch.StartNew();
+                var plans = new FastOcrAssistPlan?[batch.Count];
+                PaddleOcrRecognizer.OcrBatchDiagnostics? metrics = null;
+                var cleanWatch = new Stopwatch();
+                var elapsed = Stopwatch.StartNew();
 
-                FastOcrAssistPlan?[]? assistPlans = null;
-                var fastMatchMs = 0.0;
-                var fastAcceptedCount = 0;
-                var fastRejectedCount = 0;
-                if (fastOcrAssist is not null)
+                PaddleOcrRecognizer.OcrBatchRecognition Recognize()
                 {
-                    assistPlans = new FastOcrAssistPlan?[batch.Count];
+                    var inputs = new OcrBatchInput[batch.Count];
                     for (var i = 0; i < batch.Count; i++)
                     {
                         var capture = batch[i];
-                        var plan = fastOcrAssist.Plan(capture.Index, capture.Rarity, capture.Image, capture.Rois);
-                        assistPlans[i] = plan;
-                        fastMatchMs += plan.FastMatchMs;
-                        fastAcceptedCount += plan.FastAcceptedCount;
-                        fastRejectedCount += plan.FastRejectedCount;
+                        try { if (!checkHealth && capture.Rarity != "pending") plans[i] = fastOcrAssist?.Plan(capture.Index, capture.Rarity, capture.Image, capture.Rois); }
+                        catch (Exception ex) when (IsolatedOcr.Recoverable(ex))
+                        {
+                            scanLog.WriteEvent("OCR_ASSIST_BYPASS", $"index={capture.Index}, error={ex.GetType().Name}");
+                        }
+                        inputs[i] = new OcrBatchInput(capture.Image, plans[i]?.PpOcrRois ?? capture.Rois);
                     }
+                    inputWatch.Stop();
+                    var recognition = recognizer.RecognizeBatchDetailed(inputs);
+                    metrics = recognition.Diagnostics;
+                    cleanWatch.Start();
+                    return recognition;
                 }
 
-                var inputs = batch
-                    .Select((capture, index) => new OcrBatchInput(capture.Image, assistPlans?[index]?.PpOcrRois ?? capture.Rois))
-                    .ToArray();
-                bitmapInputSw.Stop();
-                var recognition = recognizer.RecognizeBatchDetailed(inputs);
-                var ocrBatch = recognition.Results;
-                if (Volatile.Read(ref counters.StopAfterIndex) > 0)
-                {
-                    scanLog.Write($"OCR worker {workerId} discarded recognized batch after stop signal. BatchSize={batch.Count}.");
-                    break;
-                }
-
-                var cleanSw = Stopwatch.StartNew();
-                for (var i = 0; i < batch.Count; i++)
+                OcrWorkResult Clean(int i, IReadOnlyList<OcrResult> text, bool assisted)
                 {
                     var capture = batch[i];
-                    var assistPlan = assistPlans?[i];
-                    var ocr = assistPlan?.Merge(ocrBatch[i]) ?? ocrBatch[i];
+                    if (text.Count != capture.Rois.Length || text.Count is < 4 or > 12 || text.Count % 2 != 0)
+                        throw new InvalidDataException("识别字段数量与截图不一致。");
+                    if (capture.Rarity == "pending")
+                        throw new InvalidDataException("无法确认物品品质。");
+                    if (!options.Rarities.Contains(capture.Rarity))
+                        throw new InvalidDataException("识别队列中出现未选中的品质。");
+                    if (options.StopAtNonLevel15 && DriveDiscLevel.Parse(text[1].Text) is { Current: < 15 } level
+                        && level.Matches(capture.Rarity))
+                    {
+                        // The stop disc is not exported. Confirm its level on the
+                        // saved image even if an unrelated stat failed to read.
+                        using var crop = capture.Image.Clone(capture.Rois[1], capture.Image.PixelFormat);
+                        using var scaled = new Bitmap(crop, crop.Width * 2, crop.Height * 2);
+                        var check = recognizer.Recognize(scaled, [new Rectangle(Point.Empty, scaled.Size)]).FirstOrDefault();
+                        return ConfirmLevelStop(capture, text, level, check, _wikiData.StatRules);
+                    }
+                    var export = cleaner.Clean(capture.Index, capture.Rarity, text);
+                    if (assisted) TryWriteFastOcrAssist(fastOcrAssistRecorder, plans[i], text, scanLog);
+                    TryWriteOcrShadowDataset(shadowDataset, capture, text, export, scanLog);
+                    TryWriteFastOcrShadow(fastOcrShadow, capture, text, export, scanLog);
+                    return OcrWorkResult.Success(capture.Index, export, capture.TargetVerificationKind, null, capture.Position);
+                }
+
+                OcrWorkResult Read(PaddleOcrRecognizer.OcrBatchRecognition batchResult, int i)
+                {
+                    var raw = batchResult.Results[i];
+                    if (raw.Count != (plans[i]?.PpOcrRois.Length ?? batch[i].Rois.Length))
+                        throw new InvalidDataException("批量识别返回的字段不完整。");
+                    return Clean(i, plans[i]?.Merge(raw) ?? raw, true);
+                }
+
+                OcrWorkResult Retry(int i, Exception cause)
+                {
+                    var capture = batch[i];
+                    Interlocked.Increment(ref counters.Retries);
+                    scanLog.WriteEvent("OCR_SINGLE_RETRY", $"index={capture.Index}, batchSize={batch.Count}, error={cause.GetType().Name}");
+                    IReadOnlyList<OcrResult>? text = null;
                     try
                     {
-                        var export = cleaner.Clean(capture.Index, capture.Rarity, ocr);
-                        TryWriteFastOcrAssist(fastOcrAssistRecorder, assistPlan, ocr, scanLog);
-                        TryWriteOcrShadowDataset(shadowDataset, capture, ocr, export, scanLog);
-                        TryWriteFastOcrShadow(fastOcrShadow, capture, ocr, export, scanLog);
-                        ocrResults.Add(OcrWorkResult.Success(
-                            capture.Index,
-                            export,
-                            capture.TargetVerificationKind,
-                            BuildOcrDetail(capture, ocr), capture.Position));
+                        // Retry the saved image with every field, without templates or another game click.
+                        text = recognizer.Recognize(capture.Image, capture.Rois);
+                        var result = Clean(i, text, false);
+                        Interlocked.Increment(ref counters.Recovered);
+                        scanLog.WriteEvent("OCR_SINGLE_RECOVERED", $"index={capture.Index}, source=full_panel");
+                        return result;
                     }
-                    catch (Exception ex)
+                    catch (Exception error) when (IsolatedOcr.Recoverable(error))
                     {
-                        if (normalizedRetryEnabled && NeedsNormalizedOcrRetry(ocr))
+                        if (text is not null && capture.Rarity != "pending" && (error is InvalidDataException || normalizedRetryEnabled || NeedsNormalizedOcrRetry(text)))
                         {
                             try
                             {
-                                using var normalized = VisualProbeEvaluator.NormalizeLuminance(capture.Image);
-                                var retryOcr = recognizer.Recognize(normalized, capture.Rois);
-                                var retryExport = cleaner.Clean(capture.Index, capture.Rarity, retryOcr);
-                                scanLog.WriteEvent("OCR_LUMINANCE_RETRY_ACCEPTED", $"index={capture.Index}, originalError={SanitizeLogValue(ex.Message)}, emptyOrLowConfidence={NeedsNormalizedOcrRetry(ocr)}");
-                                TryWriteOcrShadowDataset(shadowDataset, capture, retryOcr, retryExport, scanLog);
-                                TryWriteFastOcrShadow(fastOcrShadow, capture, retryOcr, retryExport, scanLog);
-                                ocrResults.Add(OcrWorkResult.Success(
-                                    capture.Index,
-                                    retryExport,
-                                    capture.TargetVerificationKind,
-                                    BuildOcrDetail(capture, retryOcr), capture.Position));
-                                continue;
+                                using var image = VisualProbeEvaluator.NormalizeLuminance(capture.Image);
+                                var result = Clean(i, recognizer.Recognize(image, capture.Rois), false);
+                                Interlocked.Increment(ref counters.Recovered);
+                                scanLog.WriteEvent("OCR_SINGLE_RECOVERED", $"index={capture.Index}, source=normalized_panel");
+                                return result;
                             }
-                            catch (Exception retryException)
+                            catch (Exception normalized) when (IsolatedOcr.Recoverable(normalized))
                             {
-                                scanLog.WriteEvent("OCR_LUMINANCE_RETRY_REJECTED", $"index={capture.Index}, originalError={SanitizeLogValue(ex.Message)}, retryError={SanitizeLogValue(retryException.Message)}");
+                                scanLog.WriteEvent("OCR_LUMINANCE_RETRY_REJECTED", $"index={capture.Index}, error={normalized.GetType().Name}");
                             }
                         }
-
-                        var detail = BuildErrorDetail(capture, ocr, ex);
-                        ocrResults.Add(OcrWorkResult.Failure(
-                            capture.Index,
-                            capture.TargetVerificationKind,
-                            detail,
-                            ex.Message));
+                        if (error is Microsoft.ML.OnnxRuntime.OnnxRuntimeException)
+                        {
+                            // A broken inference session is distinct from an unreadable item.
+                            recognizer = engine.Rebuild();
+                            scanLog.WriteEvent("OCR_ENGINE_RESTART", $"worker={workerId}, index={capture.Index}");
+                            try
+                            {
+                                var result = Clean(i, recognizer.Recognize(capture.Image, capture.Rois), false);
+                                Interlocked.Increment(ref counters.Recovered);
+                                return result;
+                            }
+                            catch (Microsoft.ML.OnnxRuntime.OnnxRuntimeException ex)
+                            {
+                                throw new InvalidOperationException("重新初始化后识别引擎仍然不可用。", ex);
+                            }
+                            catch (Exception ex) when (IsolatedOcr.Recoverable(ex))
+                            {
+                                scanLog.WriteEvent("OCR_RESTART_ITEM_ERROR", $"index={capture.Index}, error={ex.GetType().Name}");
+                            }
+                        }
+                        byte[]? imageBytes = null;
+                        try
+                        {
+                            using var encoded = new MemoryStream();
+                            capture.Image.Save(encoded, System.Drawing.Imaging.ImageFormat.Png);
+                            imageBytes = encoded.ToArray();
+                        }
+                        catch (Exception ex) when (IsolatedOcr.Recoverable(ex))
+                        {
+                            scanLog.WriteEvent("OCR_DIAGNOSTICS_ERROR", $"index={capture.Index}, error={ex.GetType().Name}");
+                        }
+                        return OcrWorkResult.Failure(capture.Index, capture.TargetVerificationKind,
+                            text is null ? BuildBatchErrorDetail(capture, error) : BuildErrorDetail(capture, text, error),
+                            error.Message, capture.Position) with { FailureImage = imageBytes };
                     }
                 }
-                cleanSw.Stop();
-                var backlog = Math.Max(0, Volatile.Read(ref counters.Queued) - Volatile.Read(ref counters.Completed) - Volatile.Read(ref counters.Failed));
-                diagnostics.Write(
-                    workerId,
-                    batch.Count,
-                    recognition.Diagnostics,
-                    bitmapInputSw.Elapsed.TotalMilliseconds,
-                    cleanSw.Elapsed.TotalMilliseconds,
-                    fallbackCount: 0,
-                    backlog,
-                    fastMatchMs,
-                    fastAcceptedCount,
-                    fastRejectedCount,
-                    recognition.Diagnostics.RoiCount);
-            }
-            catch (Exception ex)
-            {
-                foreach (var capture in batch)
-                {
-                    ocrResults.Add(OcrWorkResult.Failure(
-                        capture.Index,
-                        capture.TargetVerificationKind,
-                        BuildBatchErrorDetail(capture, ex),
-                        ex.Message));
-                }
 
-                scanLog.Write($"OCR worker {workerId} batch failed: {ex}");
+                // A missing sequence number must fault the worker and release
+                // a blocked producer, never leave a permanent hole in the sorter.
+                int published = 0;
+                void Publish(OcrWorkResult result)
+                {
+                    if (result.Index != batch[published].Index)
+                        throw new InvalidDataException("OCR 返回的序号与采集记录不符。");
+                    ocrResults.Add(result);
+                    published++;
+                }
+                var retries = IsolatedOcr.Run<PaddleOcrRecognizer.OcrBatchRecognition, OcrWorkResult>(
+                    batch.Count, Recognize, Read, Retry, Publish, () => counters.StopOcr);
+                if (published != batch.Count && !counters.StopOcr)
+                    throw new InvalidDataException("OCR 未返回完整批次。");
+                cleanWatch.Stop();
+                try
+                {
+                    var backlog = CurrentOcrBacklog(counters);
+                    metrics ??= new PaddleOcrRecognizer.OcrBatchDiagnostics(batch.Sum(c => c.Rois.Length),
+                        0, 0, 0, 0, 0, elapsed.Elapsed.TotalMilliseconds);
+                    diagnostics.Write(workerId, batch.Count, metrics, inputWatch.Elapsed.TotalMilliseconds,
+                        cleanWatch.Elapsed.TotalMilliseconds, retries, backlog,
+                        plans.Sum(x => x?.FastMatchMs ?? 0), plans.Sum(x => x?.FastAcceptedCount ?? 0),
+                        plans.Sum(x => x?.FastRejectedCount ?? 0), metrics.RoiCount);
+                }
+                catch (IOException error)
+                {
+                    scanLog.WriteEvent("OCR_DIAGNOSTICS_ERROR", $"worker={workerId}, error={error.GetType().Name}");
+                }
             }
             finally
             {
@@ -5256,118 +3494,6 @@ public sealed partial class ScanController
         }
 
         scanLog.Write($"OCR worker {workerId} stopped.");
-    }
-
-    private static void ConsumeOcrResults(
-        BlockingCollection<OcrWorkResult> ocrResults,
-        ConcurrentBag<DriveDiscExport> results,
-        Counters counters,
-        string outputDir,
-        IProgress<ScanProgress> progress,
-        ScanLog scanLog,
-        DuplicateGuard duplicateGuard,
-        ScanOptions options,
-        CancellationTokenSource linked)
-    {
-        var pending = new SortedDictionary<int, OcrWorkResult>();
-        var nextIndex = 1;
-        foreach (var result in ocrResults.GetConsumingEnumerable())
-        {
-            if (Volatile.Read(ref counters.StopAfterIndex) > 0)
-            {
-                continue;
-            }
-
-            pending[result.Index] = result;
-            nextIndex = FlushOcrResults(pending, nextIndex, allowGaps: false, results, counters, outputDir, progress, scanLog, duplicateGuard, options, linked);
-        }
-
-        _ = FlushOcrResults(pending, nextIndex, allowGaps: true, results, counters, outputDir, progress, scanLog, duplicateGuard, options, linked);
-    }
-
-    private static int FlushOcrResults(
-        SortedDictionary<int, OcrWorkResult> pending,
-        int nextIndex,
-        bool allowGaps,
-        ConcurrentBag<DriveDiscExport> results,
-        Counters counters,
-        string outputDir,
-        IProgress<ScanProgress> progress,
-        ScanLog scanLog,
-        DuplicateGuard duplicateGuard,
-        ScanOptions options,
-        CancellationTokenSource linked)
-    {
-        if (Volatile.Read(ref counters.StopAfterIndex) > 0)
-        {
-            pending.Clear();
-            return nextIndex;
-        }
-
-        while (pending.Count > 0)
-        {
-            var index = nextIndex;
-            if (!pending.TryGetValue(index, out var result))
-            {
-                if (!allowGaps)
-                {
-                    break;
-                }
-
-                index = pending.Keys.First();
-                result = pending[index];
-            }
-
-            pending.Remove(index);
-            nextIndex = Math.Max(nextIndex, index + 1);
-            if (result.Export is not null)
-            {
-                if (options.StopAtNonLevel15 && result.Export.Level != 15)
-                {
-                    Interlocked.CompareExchange(ref counters.StopAfterIndex, result.Index, 0);
-                    Interlocked.CompareExchange(ref counters.StopReason, "non_level_15_stop", null);
-                    pending.Clear();
-                    var detail = result.ErrorDetail ?? BuildExportDetail(result.Export);
-                    File.WriteAllText(Path.Combine(outputDir, $"{result.Index:0000}.non15.txt"), detail);
-                    scanLog.Write($"Stop at #{result.Index}: detected non-15 drive disc {result.Export.Name} {result.Export.Rarity} {result.Export.Level}/{result.Export.MaxLevel}.");
-                    Report(progress, counters, $"检测到非15级驱动盘 #{result.Index}：{result.Export.Level}/{result.Export.MaxLevel}，扫描停止。");
-                    linked.Cancel();
-                    return nextIndex;
-                }
-
-                if (!duplicateGuard.Observe(result.Export, result.TargetVerificationKind, out var duplicateReason, result.Position))
-                {
-                    Interlocked.CompareExchange(ref counters.StopAfterIndex, result.Index, 0);
-                    Interlocked.CompareExchange(ref counters.StopReason, "duplicate_guard", null);
-                    scanLog.Write($"Duplicate guard canceled scan at #{result.Index}: {duplicateReason}");
-                    Report(progress, counters, $"重复保护触发：{duplicateReason}");
-                    linked.Cancel();
-                    return nextIndex;
-                }
-
-                scanLog.WriteEvent(
-                    "ITEM_TARGET_VERIFICATION",
-                    $"index={result.Index}, kind={result.TargetVerificationKind}");
-                if (result.Position is { } position)
-                    scanLog.WriteEvent("ITEM_POSITION_VERIFIED", $"index={result.Index}, logicalRow={position.Row}, column={position.Column}, kind={result.TargetVerificationKind}");
-
-                results.Add(result.Export);
-                Interlocked.Increment(ref counters.Completed);
-                var message = result.Export.Index % 25 == 0
-                    ? $"识别 #{result.Export.Index}：{result.Export.Name} {result.Export.Rarity} {result.Export.Level}/{result.Export.MaxLevel}"
-                    : "";
-                Report(progress, counters, message, result.Export);
-            }
-            else
-            {
-                Interlocked.Increment(ref counters.Failed);
-                File.WriteAllText(Path.Combine(outputDir, $"{result.Index:0000}.error.txt"), result.ErrorDetail ?? result.ErrorMessage ?? "Unknown OCR error");
-                scanLog.Write($"OCR item failed #{result.Index}: {result.ErrorMessage}");
-                Report(progress, counters, $"识别失败 #{result.Index}：{result.ErrorMessage}");
-            }
-        }
-
-        return nextIndex;
     }
 
     private static bool TryTakeBatch(BlockingCollection<DiscCapture> queue, int maxBatchSize, out List<DiscCapture> batch)
@@ -5553,7 +3679,7 @@ public sealed partial class ScanController
         "inventory_count_ocr_failed",
         "仓库数量识别失败",
         message,
-        "请确认仓库数量区域完整可见，并关闭遮挡或缩放后重试。",
+        "请确认游戏为 16:9 窗口模式、左上角驱动仓库数量完整可见，并关闭 HDR、显卡滤镜或 FPS 监控叠层后重试。",
         details);
 
     private static ScannerFailureException NavigationFailure(
@@ -5579,7 +3705,7 @@ public sealed partial class ScanController
         });
     }
 
-    private sealed class DiscCapture : IDisposable
+    internal sealed class DiscCapture : IDisposable
     {
         public int Index { get; }
         public string Rarity { get; }
@@ -5587,6 +3713,8 @@ public sealed partial class ScanController
         public CvRect[] Rois { get; }
         public TargetVerificationKind TargetVerificationKind { get; }
         public VerifiedInventoryPosition? Position { get; }
+        // Producer-owned count at enqueue time. OCR can lag several rows behind.
+        public int? ExpectedOrdinal { get; }
 
         public DiscCapture(
             int index,
@@ -5594,8 +3722,9 @@ public sealed partial class ScanController
             Bitmap image,
             CvRect[] rois,
             TargetVerificationKind targetVerificationKind,
-            VerifiedInventoryPosition? position = null)
+            VerifiedInventoryPosition? position = null, int? expectedOrdinal = null)
         {
+            ExpectedOrdinal = expectedOrdinal;
             Index = index;
             Rarity = rarity;
             Image = image;
@@ -5610,8 +3739,27 @@ public sealed partial class ScanController
         }
     }
 
-    private sealed record ScanRuntimeState(
-        bool QuickPanelAcceptEnabled,
+    internal static ScanRuntimeState CreateRuntime(ScanOptions options, ScanProfile profile, int queueCapacity)
+    {
+        var adaptiveTimingActive = options.AdaptiveTiming ?? options.FastMode;
+        var panelStability = new PanelStabilitySelector(options.PanelStabilityMode);
+        return new ScanRuntimeState(
+            adaptiveTimingActive,
+            adaptiveTimingActive ? new AdaptiveTimingState() : null,
+            adaptiveTimingActive ? new AdaptiveOcrThrottle(queueCapacity) : null,
+            panelStability,
+            new PanelProbeHealth(),
+            new ProfileHealthGate(),
+            options.PanelAcceptMode,
+            options.PostScrollPanelAcceptMode,
+            options.PanelFloorMode,
+            Math.Clamp(options.PanelMinAcceptFloorMs, 90, 120),
+            Math.Clamp(options.SameRowPanelMinAcceptFloorMs, 100, 120),
+            Math.Clamp(options.PostScrollPanelMinAcceptFloorMs, 100, 120),
+            EffectiveScrollTickDelay(profile, options.ScrollTickDelayOverrideMs));
+    }
+
+    internal sealed record ScanRuntimeState(
         bool AdaptiveTimingActive,
         AdaptiveTimingState? AdaptiveTiming,
         AdaptiveOcrThrottle? OcrThrottle,
@@ -5629,6 +3777,16 @@ public sealed partial class ScanController
         public string VisualProfileId { get; set; } = "";
         public SelectionAnchorSettings Anchor { get; set; } = new(SelectionAnchorMode.Off, "default", new(), false);
         public VerifiedInventoryTraversal? Positions { get; set; }
+        public ViewportContinuity? Continuity { get; set; }
+        public PanelGeometry? Layout { get; set; }
+        public ImageSignature[]? LastQueuedPanel { get; set; }
+        public int? LastPanelEpoch { get; set; }
+        public ScanPacingPolicy Pacing { get; } = new();
+        public PaddleOcrRecognizer? QualityRecognizer { get; set; }
+        public int GridChecks, GridCrops;
+        public int QualityReads { get; set; }
+        public TimeSpan GridTime;
+        public TimeSpan QualityTime { get; set; }
     }
 
     private static bool NeedsNormalizedOcrRetry(IReadOnlyList<OcrResult> ocr)
@@ -5641,15 +3799,15 @@ public sealed partial class ScanController
         return value.Replace('\r', ' ').Replace('\n', ' ').Replace(',', ';');
     }
 
-    private enum PanelStabilitySource
+    internal enum PanelStabilitySource
     {
         Panel,
         TextCore
     }
 
-    private sealed record PanelStabilityDecision(PanelStabilitySource Source, string SourceName, string Reason);
+    internal sealed record PanelStabilityDecision(PanelStabilitySource Source, string SourceName, string Reason);
 
-    private sealed class PanelProbeHealth
+    internal sealed class PanelProbeHealth
     {
         private const int WarmupItems = 12;
         private const int ZeroChangeLimit = 3;
@@ -5692,7 +3850,7 @@ public sealed partial class ScanController
         }
     }
 
-    private sealed class ProfileHealthGate
+    internal sealed class ProfileHealthGate
     {
         private const int PanelWarmupItems = 12;
         private const int OverlapWarmupScrolls = 12;
@@ -5777,7 +3935,7 @@ public sealed partial class ScanController
         }
     }
 
-    private sealed class PanelStabilitySelector
+    internal sealed class PanelStabilitySelector
     {
         public const int DefaultWarmupItems = 12;
         public const int MinimumTextCoreGainMilliseconds = 15;
@@ -5884,352 +4042,7 @@ public sealed partial class ScanController
         private readonly record struct PanelStabilitySample(double PanelStableMilliseconds, double TextCoreStableMilliseconds);
     }
 
-    private sealed record FirstPairCommit(int Column, string Rarity, PanelCapture Capture);
-
-    private sealed record FirstPairWitnessCandidate(
-        int VisualRow,
-        int Column,
-        System.Drawing.Point Point);
-
-    private sealed class FirstPairBootstrapResult : IDisposable
-    {
-        public FirstPairBootstrapResult(
-            PanelCapture first,
-            PanelCapture second,
-            ImageSignature[] currentPanelSignatures,
-            string currentPanelLabel)
-        {
-            First = first;
-            Second = second;
-            CurrentPanelSignatures = currentPanelSignatures;
-            CurrentPanelLabel = currentPanelLabel;
-        }
-
-        public PanelCapture First { get; }
-        public PanelCapture Second { get; }
-        public ImageSignature[] CurrentPanelSignatures { get; }
-        public string CurrentPanelLabel { get; }
-
-        public void Dispose()
-        {
-            First.Dispose();
-            Second.Dispose();
-        }
-    }
-
-    private sealed class PanelCapture : IDisposable
-    {
-        private bool _imageTaken;
-
-        public PanelCapture(
-            Bitmap image,
-            int visibleRoiCount,
-            double waitMilliseconds,
-            bool usedFallback,
-            ImageSignature[] probeSignatures,
-            int frameCount,
-            double? changeMilliseconds,
-            double? selectionChangeMilliseconds,
-            double? fullRoiMilliseconds,
-            double? stableMilliseconds,
-            double? panelTextStableMilliseconds,
-            string panelStableSource,
-            string panelStabilityReason,
-            double captureMilliseconds,
-            double signatureMilliseconds,
-            double visibleRoiMilliseconds,
-            double frameLoopMilliseconds,
-            double frameToBitmapMilliseconds,
-            int bitmapCreatedCount,
-            int minimumAcceptMilliseconds,
-            int requiredStableFrames,
-            int adaptiveSampleCount,
-            string adaptiveReason,
-            string acceptReason,
-            bool quickAccept,
-            string quickRejectReason,
-            PanelAcceptMode panelAcceptMode,
-            PostScrollPanelAcceptMode postScrollPanelAcceptMode,
-            PanelFloorMode panelFloorMode,
-            int panelMinAcceptFloorMs,
-            int sameRowPanelFloorMs,
-            int postScrollPanelFloorMs,
-            string panelFloorReason,
-            double floorWaitLimitedMilliseconds,
-            double panelAcceptElapsedVsFloorMilliseconds,
-            int roiCompleteFrames,
-            int selectedStableFrames,
-            int targetSelectionStableFrames,
-            TargetVerificationKind targetVerificationKind,
-            string acceptGateReason)
-        {
-            Image = image;
-            VisibleRoiCount = visibleRoiCount;
-            WaitMilliseconds = waitMilliseconds;
-            UsedFallback = usedFallback;
-            ProbeSignatures = probeSignatures;
-            FrameCount = frameCount;
-            ChangeMilliseconds = changeMilliseconds;
-            SelectionChangeMilliseconds = selectionChangeMilliseconds;
-            FullRoiMilliseconds = fullRoiMilliseconds;
-            StableMilliseconds = stableMilliseconds;
-            PanelTextStableMilliseconds = panelTextStableMilliseconds;
-            PanelStableSource = panelStableSource;
-            PanelStabilityReason = panelStabilityReason;
-            CaptureMilliseconds = captureMilliseconds;
-            SignatureMilliseconds = signatureMilliseconds;
-            VisibleRoiMilliseconds = visibleRoiMilliseconds;
-            FrameLoopMilliseconds = frameLoopMilliseconds;
-            FrameToBitmapMilliseconds = frameToBitmapMilliseconds;
-            BitmapCreatedCount = bitmapCreatedCount;
-            MinimumAcceptMilliseconds = minimumAcceptMilliseconds;
-            RequiredStableFrames = requiredStableFrames;
-            AdaptiveSampleCount = adaptiveSampleCount;
-            AdaptiveReason = adaptiveReason;
-            AcceptReason = acceptReason;
-            QuickAccept = quickAccept;
-            QuickRejectReason = quickRejectReason;
-            PanelAcceptMode = panelAcceptMode;
-            PostScrollPanelAcceptMode = postScrollPanelAcceptMode;
-            PanelFloorMode = panelFloorMode;
-            PanelMinAcceptFloorMs = panelMinAcceptFloorMs;
-            SameRowPanelFloorMs = sameRowPanelFloorMs;
-            PostScrollPanelFloorMs = postScrollPanelFloorMs;
-            PanelFloorReason = panelFloorReason;
-            FloorWaitLimitedMilliseconds = floorWaitLimitedMilliseconds;
-            PanelAcceptElapsedVsFloorMilliseconds = panelAcceptElapsedVsFloorMilliseconds;
-            RoiCompleteFrames = roiCompleteFrames;
-            SelectedStableFrames = selectedStableFrames;
-            TargetSelectionStableFrames = targetSelectionStableFrames;
-            TargetVerificationKind = targetVerificationKind;
-            AcceptGateReason = acceptGateReason;
-        }
-
-        public Bitmap Image { get; }
-        public int VisibleRoiCount { get; }
-        public double WaitMilliseconds { get; }
-        public bool UsedFallback { get; }
-        public ImageSignature[] ProbeSignatures { get; }
-        public int FrameCount { get; }
-        public double? ChangeMilliseconds { get; }
-        public double? SelectionChangeMilliseconds { get; }
-        public double? FullRoiMilliseconds { get; }
-        public double? StableMilliseconds { get; }
-        public double? PanelTextStableMilliseconds { get; }
-        public string PanelStableSource { get; }
-        public string PanelStabilityReason { get; }
-        public double CaptureMilliseconds { get; }
-        public double SignatureMilliseconds { get; }
-        public double VisibleRoiMilliseconds { get; }
-        public double FrameLoopMilliseconds { get; }
-        public double FrameToBitmapMilliseconds { get; }
-        public int BitmapCreatedCount { get; }
-        public int MinimumAcceptMilliseconds { get; }
-        public int RequiredStableFrames { get; }
-        public int AdaptiveSampleCount { get; }
-        public string AdaptiveReason { get; }
-        public string AcceptReason { get; }
-        public bool QuickAccept { get; }
-        public string QuickRejectReason { get; }
-        public PanelAcceptMode PanelAcceptMode { get; }
-        public PostScrollPanelAcceptMode PostScrollPanelAcceptMode { get; }
-        public PanelFloorMode PanelFloorMode { get; }
-        public int PanelMinAcceptFloorMs { get; }
-        public int SameRowPanelFloorMs { get; }
-        public int PostScrollPanelFloorMs { get; }
-        public string PanelFloorReason { get; }
-        public double FloorWaitLimitedMilliseconds { get; }
-        public double PanelAcceptElapsedVsFloorMilliseconds { get; }
-        public int RoiCompleteFrames { get; }
-        public int SelectedStableFrames { get; }
-        public int TargetSelectionStableFrames { get; }
-        public TargetVerificationKind TargetVerificationKind { get; }
-        public string AcceptGateReason { get; }
-
-        public Bitmap TakeImage()
-        {
-            _imageTaken = true;
-            return Image;
-        }
-
-        public void Dispose()
-        {
-            if (!_imageTaken)
-            {
-                Image.Dispose();
-            }
-        }
-    }
-
-    private sealed record SelectionRefreshCapture(
-        ImageSignature[] PanelSignatures,
-        Rectangle SelectionProbeRect,
-        ImageSignature SelectionSignature,
-        bool RefreshReady,
-        bool SelectionRoundTripReady);
-
-    private sealed class StalePanelException : TimeoutException
-    {
-        public StalePanelException(string message)
-            : base(message)
-        {
-        }
-    }
-
-    private sealed class PanelCaptureTimeoutException : TimeoutException
-    {
-        public PanelCaptureTimeoutException(
-            int visibleRois,
-            int totalRois,
-            string? firstMissingRoi,
-            RowPresenceProbeResult? firstMissingProbe,
-            string acceptGateReason,
-            bool sawPanelChange,
-            bool selectionChanged,
-            int stableFrames,
-            int requiredStableFrames,
-            int frameCount)
-            : base("详情面板截图等待超时。")
-        {
-            VisibleRois = visibleRois;
-            TotalRois = totalRois;
-            FirstMissingRoi = firstMissingRoi;
-            ReferenceLuma = firstMissingProbe?.ReferenceLuma;
-            CandidateLuma = firstMissingProbe?.CandidateLuma;
-            LumaDelta = firstMissingProbe?.LumaDelta;
-            AllowedLumaDelta = firstMissingProbe?.AllowedLumaDelta;
-            EdgeDensityPermille = firstMissingProbe?.EdgeDensityPermille;
-            MinimumEdgeDensityPermille = firstMissingProbe?.MinimumEdgeDensityPermille;
-            AcceptGateReason = acceptGateReason;
-            SawPanelChange = sawPanelChange;
-            SelectionChanged = selectionChanged;
-            StableFrames = stableFrames;
-            RequiredStableFrames = requiredStableFrames;
-            FrameCount = frameCount;
-        }
-
-        public int VisibleRois { get; }
-        public int TotalRois { get; }
-        public string? FirstMissingRoi { get; }
-        public int? ReferenceLuma { get; }
-        public int? CandidateLuma { get; }
-        public int? LumaDelta { get; }
-        public int? AllowedLumaDelta { get; }
-        public int? EdgeDensityPermille { get; }
-        public int? MinimumEdgeDensityPermille { get; }
-        public string AcceptGateReason { get; }
-        public bool SawPanelChange { get; }
-        public bool SelectionChanged { get; }
-        public int StableFrames { get; }
-        public int RequiredStableFrames { get; }
-        public int FrameCount { get; }
-    }
-
-    private sealed class PanelCellCaptureException : TimeoutException, IScannerFailureException
-    {
-        public PanelCellCaptureException(
-            int pass,
-            int visualRow,
-            int column,
-            int maxColumns,
-            int? logicalRow,
-            int attempts,
-            GameWindow window,
-            string visualProfileId,
-            Exception innerException)
-            : base($"详情面板截图等待超时：logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={visualRow}, col={column}/{maxColumns}。", innerException)
-        {
-            Pass = pass;
-            VisualRow = visualRow;
-            Column = column;
-            MaxColumns = maxColumns;
-            LogicalRow = logicalRow;
-            var timeout = innerException as PanelCaptureTimeoutException;
-            DiagnosticDetails = ScanDiagnosticDetails.PanelCapture(
-                logicalRow,
-                visualRow,
-                column,
-                maxColumns,
-                timeout?.VisibleRois ?? 0,
-                timeout?.TotalRois ?? 0,
-                timeout?.FirstMissingRoi,
-                timeout?.ReferenceLuma,
-                timeout?.CandidateLuma,
-                timeout?.LumaDelta,
-                timeout?.AllowedLumaDelta,
-                timeout?.EdgeDensityPermille,
-                timeout?.MinimumEdgeDensityPermille,
-                timeout?.AcceptGateReason ?? "unknown",
-                timeout?.SawPanelChange ?? false,
-                timeout?.SelectionChanged ?? false,
-                timeout?.StableFrames ?? 0,
-                timeout?.RequiredStableFrames ?? 0,
-                attempts,
-                timeout?.FrameCount ?? 0,
-                window.ClientScreenRect.Width,
-                window.ClientScreenRect.Height,
-                window.Dpi,
-                window.ActiveCaptureMode,
-                visualProfileId);
-        }
-
-        public int Pass { get; }
-        public int VisualRow { get; }
-        public int Column { get; }
-        public int MaxColumns { get; }
-        public int? LogicalRow { get; }
-        public IReadOnlyDictionary<string, object?> DiagnosticDetails { get; }
-        public string Code => "panel_capture_timeout";
-        public string Title => "驱动盘详情读取超时";
-        public string Remedy => "请保持游戏前台且无遮挡后重试；持续发生时请打开日志。";
-        public bool Retryable => true;
-    }
-
-    private sealed record OcrWorkResult(
-        int Index,
-        DriveDiscExport? Export,
-        TargetVerificationKind TargetVerificationKind,
-        string? ErrorDetail,
-        string? ErrorMessage,
-        VerifiedInventoryPosition? Position = null)
-    {
-        public static OcrWorkResult Success(
-            int index,
-            DriveDiscExport export,
-            TargetVerificationKind targetVerificationKind,
-            string? detail = null,
-            VerifiedInventoryPosition? position = null)
-        {
-            return new OcrWorkResult(index, export, targetVerificationKind, detail, null, position);
-        }
-
-        public static OcrWorkResult Failure(
-            int index,
-            TargetVerificationKind targetVerificationKind,
-            string errorDetail,
-            string errorMessage)
-        {
-            return new OcrWorkResult(index, null, targetVerificationKind, errorDetail, errorMessage);
-        }
-    }
-
-    private sealed class Counters
-    {
-        public int Visited;
-        public int Queued;
-        public int Completed;
-        public int Failed;
-        public int StopAfterIndex;
-        public string? StopReason;
-    }
-
-    private enum RowScanResult
-    {
-        Completed,
-        Stop
-    }
-
-    private readonly record struct OverlapRowCandidate(int LogicalRow, int VisualRow);
+    internal readonly record struct OverlapRowCandidate(int LogicalRow, int VisualRow);
 
     private readonly record struct RarityProbe(
         string? Rarity,
@@ -6240,7 +4053,7 @@ public sealed partial class ScanController
         int Margin,
         bool FullScan);
 
-    private sealed class ScanLog : IDisposable
+    internal sealed class ScanLog : IDisposable
     {
         private readonly object _sync = new();
         private readonly StreamWriter _writer;
@@ -6314,137 +4127,6 @@ public sealed partial class ScanController
         }
     }
 
-    internal sealed class DuplicateGuard
-    {
-        private readonly int _threshold;
-        private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
-        private readonly HashSet<VerifiedInventoryPosition> _seenPositions = new();
-        private string? _previousFingerprint;
-        private int _consecutiveIdenticalCount;
-        private int _consecutiveSeenDuplicateCount;
-
-        public DuplicateGuard(int threshold)
-        {
-            _threshold = Math.Max(1, threshold);
-        }
-
-        public bool Observe(
-            DriveDiscExport item,
-            TargetVerificationKind targetVerificationKind,
-            out string? reason,
-            VerifiedInventoryPosition? position = null)
-        {
-            reason = null;
-            var fingerprint = Fingerprint(item);
-            if (position is { } verified)
-            {
-                if (!Enum.IsDefined(targetVerificationKind) || verified.Row < 1 || verified.Column < 1)
-                {
-                    reason = "目标切换或格子位置证据无效。";
-                    return false;
-                }
-                if (_seenPositions.Contains(verified))
-                {
-                    reason = $"同一已验证格子被重复读取：逻辑行 {verified.Row}，列 {verified.Column}。";
-                    return false;
-                }
-
-                // A verified position proves which cell was clicked, not that the detail panel
-                // refreshed to it. Adjacent identical content still needs the neighbor round-trip.
-                if (_previousFingerprint is not null
-                    && string.Equals(_previousFingerprint, fingerprint, StringComparison.Ordinal)
-                    && !TargetVerificationPolicy.AllowsAdjacentIdentical(targetVerificationKind))
-                {
-                    reason = "相邻驱动盘指纹完全相同，但目标格没有邻格往返验证证据，已拒绝继续扫描。";
-                    return false;
-                }
-
-                _seenPositions.Add(verified);
-                _previousFingerprint = fingerprint;
-                _seen.Add(fingerprint);
-                _consecutiveIdenticalCount = 0;
-                _consecutiveSeenDuplicateCount = 0;
-                return true;
-            }
-            var adjacentIdentical = _previousFingerprint is not null
-                && string.Equals(_previousFingerprint, fingerprint, StringComparison.Ordinal);
-            if (adjacentIdentical)
-            {
-                _consecutiveIdenticalCount++;
-            }
-            else
-            {
-                _consecutiveIdenticalCount = 0;
-            }
-
-            if (_seen.Contains(fingerprint))
-            {
-                _consecutiveSeenDuplicateCount++;
-            }
-            else
-            {
-                _consecutiveSeenDuplicateCount = 0;
-            }
-
-            _previousFingerprint = fingerprint;
-            _seen.Add(fingerprint);
-
-            if (adjacentIdentical)
-            {
-                if (TargetVerificationPolicy.AllowsAdjacentIdentical(targetVerificationKind))
-                {
-                    _consecutiveSeenDuplicateCount = 0;
-                    return true;
-                }
-
-                reason = "相邻驱动盘指纹完全相同，但目标格没有邻格往返验证证据，已拒绝继续扫描。";
-                return false;
-            }
-
-            if (_consecutiveIdenticalCount + 1 >= ConsecutiveIdenticalDuplicateThreshold)
-            {
-                reason = $"同一驱动盘连续重复达到 {_consecutiveIdenticalCount + 1} 条，疑似详情面板未切换。";
-                return false;
-            }
-
-            if (_consecutiveSeenDuplicateCount >= _threshold)
-            {
-                reason = $"连续 {_consecutiveSeenDuplicateCount} 条都已在本轮扫描中出现，疑似整行重复或滚动位移误判。";
-                return false;
-            }
-
-            return true;
-        }
-
-        private static string Fingerprint(DriveDiscExport item)
-        {
-            static string FormatStat(Dictionary<string, object> values)
-            {
-                return string.Join("|", values.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={FormatValue(kv.Value)}"));
-            }
-
-            static string FormatList(IEnumerable<Dictionary<string, object>> values)
-            {
-                return string.Join("||", values.Select(FormatStat));
-            }
-
-            static string FormatValue(object value)
-            {
-                return value is JsonElement element ? element.ToString() : value.ToString() ?? "";
-            }
-
-            return string.Join("::", [
-                item.Name,
-                item.Slot.ToString(),
-                item.Rarity,
-                item.Level.ToString(),
-                item.MaxLevel.ToString(),
-                FormatStat(item.MainStat),
-                FormatList(item.SubStats)
-            ]);
-        }
-    }
-
     private sealed class ScrollCalibrationState
     {
         public ScrollCalibrationState(ImageSignature initialSignature)
@@ -6501,17 +4183,20 @@ public sealed partial class ScanController
         public int RequiredFailureFrames { get; }
         public int MinimumScore { get; }
 
-        public void EnsureHealthy()
+        private bool _forceConfirmation;
+        public void Invalidate() => _forceConfirmation = true;
+
+        public void EnsureHealthy(GameWindow.InputFrame frame)
         {
             lock (_sync)
             {
-                if (_state.IsFresh())
+                if (!_forceConfirmation && _state.IsFresh())
                 {
                     return;
                 }
 
-                _lastFastProbe = CaptureWarehouseFastProbe(_window, _plan, _state.FastBaseline);
-                if (_state.AcceptFast(
+                _lastFastProbe = CaptureWarehouseFastProbe(_window, _plan, _state.FastBaseline, frame);
+                if (!_forceConfirmation && _state.AcceptFast(
                     _lastFastProbe.CaptureHealthy,
                     _lastFastProbe.Score,
                     MinimumScore))
@@ -6535,6 +4220,7 @@ public sealed partial class ScanController
                         _lastStrongProbe.Passed,
                         _lastStrongProbe.HeaderSignature))
                     {
+                        _forceConfirmation = false;
                         _scanLog.WriteEvent(
                             "WAREHOUSE_INPUT_GUARD_CONFIRM",
                             $"passed=True, confirmationFailures=0/{RequiredFailureFrames}, captureHealthy={_lastStrongProbe.Health.Passed}, headerDetected={_lastStrongProbe.Header.HeaderDetected}, headerScore={_lastStrongProbe.Header.HeaderScore}, gridStructureScore={_lastStrongProbe.Structure.GridStructureScore}, layoutScore={_lastStrongProbe.Structure.LayoutScore}, baselineRebuilt=True");
@@ -6646,7 +4332,8 @@ public sealed partial class ScanController
         int? InventoryCount,
         int? InventoryCapacity,
         int ConsensusFrames,
-        int Attempts);
+        int Attempts,
+        bool PageStable = false);
 
     private readonly record struct WarehouseFastProbe(
         bool CaptureHealthy,
@@ -6661,13 +4348,14 @@ public sealed partial class ScanController
         WarehouseStructureProbeResult Structure,
         WarehouseMonitorSignature HeaderSignature);
 
-    private readonly record struct ImageSignature(
+    internal readonly record struct ImageSignature(
         ulong Hash,
         int[] Samples,
-        bool EmphasizeLocalizedChanges = false);
+        bool EmphasizeLocalizedChanges = false,
+        byte[]? Text = null, int Generation = -1);
 
     private readonly record struct ViewportSignatures(ImageSignature Grid, RowVisualSignature[] Rows, SelectionAnchorObservation? Anchor = null,
-        RowVisualSignature[]? AnchorRows = null);
+        RowVisualSignature[]? AnchorRows = null, bool IsNewFrame = true, long FrameSequence = 0);
 
     private readonly record struct SafeBandMoveResult(int VisibleTopLogicalRow, bool Scrolled);
 
@@ -6675,39 +4363,16 @@ public sealed partial class ScanController
 
     private readonly record struct OverlapGapCoverage(bool Safe, int[] CoveredRows, int[] MissingRows);
 
-    private readonly record struct ScrollRowsResult(
-        bool Success,
-        string Message,
-        int RowsAdvanced = 0,
-        bool Retryable = true,
-        RowVisualSignature[]? AfterRows = null,
-        RowAdvanceEvidence Evidence = default,
-        IReadOnlyDictionary<string, object?>? DiagnosticDetails = null)
-    {
-        public static ScrollRowsResult Ok(
-            string message,
-            int rowsAdvanced = 0,
-            RowVisualSignature[]? afterRows = null,
-            RowAdvanceEvidence evidence = default,
-            IReadOnlyDictionary<string, object?>? diagnosticDetails = null) =>
-            new(true, message, rowsAdvanced, AfterRows: afterRows, Evidence: evidence, DiagnosticDetails: diagnosticDetails);
-
-        public static ScrollRowsResult Fail(
-            string message,
-            bool retryable = true,
-            RowAdvanceEvidence evidence = default,
-            IReadOnlyDictionary<string, object?>? diagnosticDetails = null) =>
-            new(false, message, Retryable: retryable, Evidence: evidence, DiagnosticDetails: diagnosticDetails);
-    }
-
-    private readonly record struct ScrollbarThumbProbe(
+    internal readonly record struct ScrollbarThumbProbe(
         bool Found,
         int StartY,
         int EndY,
         int CenterX,
-        int CenterY);
+        int CenterY,
+        bool IsNewFrame = true,
+        long FrameSequence = 0, bool SameFrame = false);
 
-    private static ScrollbarThumbProbe CaptureScrollbarThumbProbe(GameWindow window, ScanProfile profile)
+    private static ScrollbarThumbProbe CaptureScrollbarThumbProbe(IPanelWindow window, ScanProfile profile, long viewportSequence = 0, int generation = -1)
     {
         var top = window.ToScreenPoint(profile.Point("scrollBarTop"));
         var bottom = window.ToScreenPoint(profile.Point("scrollBarBottom"));
@@ -6716,10 +4381,20 @@ public sealed partial class ScanController
         var minY = Math.Min(top.Y, bottom.Y);
         var maxY = Math.Max(top.Y, bottom.Y);
         var bounds = new Rectangle(top.X - 2, minY, 5, Math.Max(1, maxY - minY + 1));
-        using var image = window.CaptureFrame(bounds);
-        var bestStart = -1;
-        var bestEnd = -1;
-        var bestCenterX = top.X;
+        var crop = window.CropCurrent(bounds, viewportSequence, generation);
+        using var image = crop ?? window.CaptureStaticFrame(bounds);
+        // A matched crop can only confirm the corresponding fresh viewport once.
+        var fresh = image.IsNewFrame || (viewportSequence > 0 && image.FrameSequence == viewportSequence
+            && generation == window.CaptureGeneration && crop is not null);
+        return ReadScrollbarThumb(image, bounds, expected, tolerance, fresh) with { SameFrame = crop is not null };
+    }
+
+    internal static ScrollbarThumbProbe ReadScrollbarThumb(CapturedFrame image, Rectangle bounds,
+        Color expected, int tolerance, bool fresh)
+    {
+        // Run markers refer to pixels in the crop. Screen Y may legitimately be -1.
+        int bestStart = -1, bestEnd = -1;
+        var bestCenterX = bounds.Left + bounds.Width / 2;
         var currentStart = -1;
         var currentXCounts = new int[bounds.Width];
 
@@ -6765,31 +4440,23 @@ public sealed partial class ScanController
 
             if (matched)
             {
-                currentStart = currentStart < 0 ? minY + localY : currentStart;
+                currentStart = currentStart < 0 ? localY : currentStart;
             }
             else
             {
-                CompleteRun(minY + localY - 1);
+                CompleteRun(localY - 1);
             }
         }
 
-        CompleteRun(maxY);
+        CompleteRun(image.Height - 1);
         return bestStart < 0
-            ? default
-            : new ScrollbarThumbProbe(true, bestStart, bestEnd, bestCenterX, (bestStart + bestEnd) / 2);
+            ? new ScrollbarThumbProbe(false, 0, 0, 0, 0, fresh, image.FrameSequence)
+            : new ScrollbarThumbProbe(true, bounds.Top + bestStart, bounds.Top + bestEnd, bestCenterX,
+                bounds.Top + (bestStart + bestEnd) / 2, fresh, image.FrameSequence);
     }
 
     private static int? ScrollbarDelta(ScrollbarThumbProbe before, ScrollbarThumbProbe after) =>
         before.Found && after.Found ? after.CenterY - before.CenterY : null;
-
-    private static int? DirectionalScrollbarDelta(
-        ScrollbarThumbProbe before,
-        ScrollbarThumbProbe after,
-        bool upward)
-    {
-        var delta = ScrollbarDelta(before, after);
-        return delta is int value ? (upward ? -value : value) : null;
-    }
 
     private static double ScrollbarPixelsPerLogicalRow(
         GameWindow window,

@@ -20,7 +20,7 @@ public sealed class SelectionAnchorPolicy
     public int MaximumOtherScore { get; set; } = 30;
     public int MaximumAsymmetry { get; set; } = 8;
     public int RequiredStableFrames { get; set; } = 2;
-    public int ReleaseMaxSamples { get; set; } = 12;
+    public int ReleaseMaxSamples { get; set; } = 24;
     public int CaptureInflatePixels { get; set; } = 8;
     public bool Validate() => EdgeBandInner > 0 && EdgeBandInner < EdgeBandOuter && EdgeBandOuter <= 100
         && SpanTop < SpanBottom && SpanTop >= -100 && SpanBottom <= 100 && SampleStep is >= 1 and <= 20
@@ -28,7 +28,7 @@ public sealed class SelectionAnchorPolicy
         && MinimumSaturation is >= 0 and <= 1 && MinimumValue is >= 0 and <= 1
         && HueMinDegrees >= 0 && HueMinDegrees < HueMaxDegrees && HueMaxDegrees <= 360
         && MaximumAsymmetry is >= 0 and <= 30 && RequiredStableFrames is >= 2 and <= 5
-        && ReleaseMaxSamples >= RequiredStableFrames && ReleaseMaxSamples <= 30 && CaptureInflatePixels is >= 0 and <= 32;
+        && ReleaseMaxSamples >= RequiredStableFrames && ReleaseMaxSamples <= 40 && CaptureInflatePixels is >= 0 and <= 32;
 }
 
 internal enum SelectionAnchorVerdict { None, Weak, Multiple, Unique }

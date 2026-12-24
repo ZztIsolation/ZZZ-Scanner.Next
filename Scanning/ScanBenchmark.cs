@@ -6,7 +6,7 @@ using ZZZScannerNext.Core;
 
 namespace ZZZScannerNext.Scanning;
 
-public static class ScanBenchmark
+public static partial class ScanBenchmark
 {
     private const double RecommendationBaselineCompletedPerSecond = 3.593;
     private const double RecommendationMinimumP10CompletedPerSecond = 3.65;
@@ -154,9 +154,21 @@ public static class ScanBenchmark
             ? (completedPerSecondStats.Average.Value - RecommendationBaselineCompletedPerSecond) * 100.0 / RecommendationBaselineCompletedPerSecond
             : null;
         var rejectReason = BuildSuiteRejectReason(reports.Count, correctnessFailCount, completedPerSecondP10, speedVsBaselinePercent);
+        var timings = reports.Where(r => r.TimingBackend != null).ToArray();
+        if (timings.Length != reports.Count || timings.Select(r => r.TimingBackend).Distinct().Count() > 1)
+            rejectReason = rejectReason == "none" ? "timing_not_comparable" : rejectReason + ",timing_not_comparable";
+        int invalidCount = scanDirectories.Length - reports.Count;
+        if (invalidCount > 0)
+            rejectReason = rejectReason == "none" ? "invalid_samples" : rejectReason + ",invalid_samples";
         var recommendedCandidate = string.Equals(rejectReason, "none", StringComparison.OrdinalIgnoreCase);
 
         Write("suite", "scan_parent", scanParent);
+        Write("suite", "input_count", scanDirectories.Length);
+        Write("suite", "invalid_count", invalidCount);
+        Write("suite", "timing_eligible_count", timings.Length);
+        foreach (var report in reports.Where(r => r.TimingBackend == null))
+            Write("suite", $"scan_{NormalizeMetricName(Path.GetFileName(report.ScanDirectory))}_timing_exclusion", report.TimingExclusion);
+        Write("suite", "exit_scope", "correctness_only");
         Write("suite", "scan_count", reports.Count);
         Write("suite", "correctness_pass_count", reports.Count(IsCorrectnessPass));
         Write("suite", "correctness_fail_count", correctnessFailCount);
@@ -205,7 +217,7 @@ public static class ScanBenchmark
         Write("suite", "speed_vs_baseline_percent", speedVsBaselinePercent);
         Write("suite", "recommended_candidate", recommendedCandidate.ToString().ToLowerInvariant());
         Write("suite", "reject_reason", rejectReason);
-        return reports.Count == 0 ? 2 : correctnessFailCount == 0 ? 0 : 1;
+        return reports.Count == 0 ? 2 : correctnessFailCount == 0 && invalidCount == 0 ? 0 : 1;
     }
 
     private static IEnumerable<string> EnumerateScanDirectories(string scanParent)
@@ -217,7 +229,8 @@ public static class ScanBenchmark
         }
 
         foreach (var directory in Directory.EnumerateDirectories(scanParent)
-                     .Where(directory => File.Exists(Path.Combine(directory, "scan.log")))
+                     .Where(directory => new[] { "scan.log", "scan-summary.json", "scan-once-result.json",
+                         "export.json", "export.partial.json" }.Any(file => File.Exists(Path.Combine(directory, file))))
                      .OrderBy(directory => directory, StringComparer.OrdinalIgnoreCase))
         {
             yield return directory;
@@ -266,7 +279,10 @@ public static class ScanBenchmark
                 return index;
             })
             .ToHashSet();
-        var exportStats = ReadExportStats(exportFile, verifiedIdenticalNeighborIndices, ReadAnchorVerifiedPositions(lines, events));
+        var positions = ReadAnchorVerifiedPositions(lines, events);
+        var skipped = events.Where(e => e.Kind == "OCR_ITEM_SKIPPED")
+            .Select(e => TryReadEventInt(e, "index", out var index) ? index : -1).ToHashSet();
+        var exportStats = ReadExportStats(exportFile, verifiedIdenticalNeighborIndices, positions, skipped);
         var invalidRoiTimeoutCount = events.Count(item => item.Kind == "PANEL_CAPTURE_TIMEOUT"
             && (item.Detail.Contains("acceptGateReason=required_core_missing", StringComparison.OrdinalIgnoreCase)
                 || item.Detail.Contains("acceptGateReason=incomplete_substat_pair", StringComparison.OrdinalIgnoreCase)
@@ -317,8 +333,12 @@ public static class ScanBenchmark
             WheelAnchorConflictCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_CONFLICT"),
             WheelAnchorFallbackCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_FALLBACK"),
             WheelAnchorDisagreementCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_SHADOW" && x.Detail.Contains("agreement=false", StringComparison.Ordinal)),
-            WheelAnchorAcceptedCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_DECISION" && x.Detail.Contains("rowsAdvanced=1", StringComparison.Ordinal)),
-            WheelAnchorOneRowCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_DECISION" && x.Detail.Contains("source=anchor", StringComparison.Ordinal)),
+            WheelAnchorAcceptedCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_DECISION"
+                && (x.Detail.Contains("rowsAdvanced=1", StringComparison.Ordinal)
+                    || x.Detail.Contains("reason=verified_two_row_recovery", StringComparison.Ordinal))),
+            WheelAnchorOneRowCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_DECISION"
+                && x.Detail.Contains("source=anchor", StringComparison.Ordinal)
+                && x.Detail.Contains("rowsAdvanced=1", StringComparison.Ordinal)),
             WheelAnchorArmCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_ARM"),
             WheelAnchorRescueCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_RESCUE"),
             WheelAnchorBaselineCount = events.Count(x => x.Kind == "WHEEL_ANCHOR_BASELINE"),
@@ -365,7 +385,8 @@ public static class ScanBenchmark
             TotalLogicalRows = overlapSummary.TotalRows,
             OverlapScannedLogicalRowsCount = overlapSummary.ScannedRows,
             OverlapMissingLogicalRowsCount = overlapSummary.MissingRows,
-            FullScanComplete = overlapSummary.FullScanComplete,
+            TraversalComplete = overlapSummary.FullScanComplete,
+            HasTerminal = terminal is not null,
             RowScrollOvershotCount = events.Count(x => x.Kind is "ROW_SCROLL_OVERSHOT" or "ROW_SCROLL_OVERSHOT_BLOCKED"),
             RowScrollRecoveryAcceptedCount = events.Count(x => x.Kind == "ROW_SCROLL_RECOVERY_ACCEPTED"),
             RowScrollRecoveryFailCount = events.Count(x => x.Kind == "ROW_SCROLL_RECOVERY_FAIL"),
@@ -384,11 +405,12 @@ public static class ScanBenchmark
             NonUnitRowScrollDoneCount = events.Count(x => x.Kind == "ROW_SCROLL_DONE"
                 && (!TryReadEventInt(x, "rowsAdvanced", out var rowsAdvanced) || rowsAdvanced != 1)),
             PanelTargetEvidenceCount = events.Count(x => x.Kind == "PANEL_TARGET_EVIDENCE"),
-            PanelNeighborRoundTripCount = events.Count(x => x.Kind == "PANEL_NEIGHBOR_ROUNDTRIP"
+            PanelNeighborRoundTripCount = events.Count(x => x.Kind == "PANEL_RETURN_CONFIRMED" || x.Kind == "PANEL_NEIGHBOR_ROUNDTRIP"
                 && x.Detail.Contains("phase=target_ready", StringComparison.OrdinalIgnoreCase)),
             TargetVerificationEventCount = events.Count(x => x.Kind == "ITEM_TARGET_VERIFICATION"),
             TargetVerificationUnknownCount = events.Count(x => x.Kind == "ITEM_TARGET_VERIFICATION"
                 && !x.Detail.Contains("kind=ChangedText", StringComparison.OrdinalIgnoreCase)
+                && !x.Detail.Contains("kind=SingleDisc", StringComparison.OrdinalIgnoreCase)
                 && !x.Detail.Contains("kind=IdenticalNeighborRoundTrip", StringComparison.OrdinalIgnoreCase)),
             TargetSelectionEvidenceMissingCount = cellTimings.Count(x => x.TargetSelectionStableFrames is null),
             TargetSelectionUnderStableCount = cellTimings.Count(x => x.TargetSelectionStableFrames is < 2),
@@ -422,7 +444,7 @@ public static class ScanBenchmark
             ClickAll = Stats.From(intervals.Select(x => x.Milliseconds)),
             ScrollDuration = Stats.From(scrollDurations),
             PanelWait = Stats.From(cellTimings.Select(x => x.PanelWaitMs)),
-            SameRowPanelWait = Stats.From(cellTimings.Where(x => !x.AfterScroll).Select(x => x.PanelWaitMs)),
+            SameRowPanelWait = Stats.From(cellTimings.Where(x => !x.PostScrollFirstCell).Select(x => x.PanelWaitMs)),
             PostScrollFirstPanelWait = Stats.From(cellTimings.Where(x => x.PostScrollFirstCell).Select(x => x.PanelWaitMs)),
             PostScrollFirstCellTotal = Stats.From(cellTimings.Where(x => x.PostScrollFirstCell).Select(x => x.TotalMs)),
             PanelFrames = Stats.From(cellTimings.Where(x => x.PanelFrames is not null).Select(x => x.PanelFrames!.Value)),
@@ -480,23 +502,55 @@ public static class ScanBenchmark
         };
         report.FullScanExpected = report.MaxItemsSetting == 0
             && string.Equals(report.Traversal, "overlap-signature-page", StringComparison.OrdinalIgnoreCase);
-        report.EffectiveFullScanComplete = report.FullScanComplete
-            || (report.FullScanExpected
-                && report.Partial == true
-                && string.Equals(report.TerminationCode, "non_level_15_stop", StringComparison.OrdinalIgnoreCase)
-                && report.Non15FileCount > 0
-                && report.LastFailed == 0
-                && ExportMatchesCompleted(report) is not false
-                && report.OverlapHardStopCount == 0
-                && report.RowScrollFalseAdvanceCount == 0);
+        var processes = events.Where(e => e.Kind == "SCAN_PROCESS").ToArray();
+        var levelOfProof = processes.Length == 1 ? ReadEvidenceLevel(processes[0].Detail) : EvidenceLevel.Unknown;
+        var modern = levelOfProof >= EvidenceLevel.Coverage;
+        if (modern)
+            report.PositionEvidenceValid = ValidTraversal(lines, events, traversal, report.AnchorVerify);
+        if (overlapMode && report.AnchorVerify && levelOfProof >= EvidenceLevel.Positions)
+        {
+            report.PositionEvidenceValid &= ValidatePrefix(events, positions, report.LastCompleted ?? -1,
+                levelOfProof >= EvidenceLevel.Details, levelOfProof >= EvidenceLevel.Returns,
+                report.TerminationCode == "non_level_15_stop" && levelOfProof >= EvidenceLevel.LevelPosition);
+        }
+        // 1.0.53 already logged positions but did not require a candidate stamp.
+        if (processes.Length > 0 || File.Exists(Path.Combine(scanDirectory, "scan-summary.json"))
+            || events.Any(e => e.Kind is "INVENTORY_END_OBSERVED" or "PANEL_DETAIL_CHECK" or "LEVEL_STOP_CONFIRMED"))
+            report.PositionEvidenceValid &= levelOfProof != EvidenceLevel.Unknown;
+        report.HasTerminal &= events.Count(e => e.Kind == "SCAN_TERMINAL") == 1;
+        var expectedFile = report.Partial == true ? "export.partial.json" : "export.json";
+        report.ExportConsistent = report.HasTerminal && terminal?.ExportFile == expectedFile
+            && report.ExportFileName == expectedFile && report.ExportItemCount.HasValue
+            && report.ExportItemCount == report.LastCompleted && exportStats.IndicesValid;
+        var clean = report.ExportConsistent && report.LastFailed == 0 && skipped.Count == 0 && report.ErrorFileCount == 0
+            && report.SlotSafetyPass && report.ExportUnverifiedDuplicateCount == 0 && report.TargetVerificationConsistent;
+        var stopIndex = report.LastCompleted.GetValueOrDefault() + 1;
+        var stopPrecondition = lines.Any(line => line.Contains("Start scan.") && line.Contains("StopAtNonLevel15=True"));
+        report.ValidLevelStop = clean && report.Partial == true && report.TerminationCode == "non_level_15_stop"
+            && stopPrecondition && report.LastQueued >= stopIndex && report.Non15FileCount == 1
+            && File.Exists(Path.Combine(scanDirectory, $"{stopIndex:0000}.non15.txt"))
+            && (!modern || events.Any(e => e.Kind == "LEVEL_STOP_CONFIRMED"
+                && TryReadEventInt(e, "index", out var stop) && stop == stopIndex
+                && TryReadEventInt(e, "level", out var level) && level is >= 0 and < 15))
+            && report.OverlapHardStopCount == 0 && report.RowScrollFalseAdvanceCount == 0;
+        var completed = clean && report.Partial == false && report.LastQueued == report.LastCompleted
+            && report.TerminationCode is "" or "scan_complete" or "item_limit_reached";
+        report.FullScanComplete = report.TraversalComplete && completed
+            && (!modern || !report.AnchorVerify || ValidateCoverage(events, positions, report));
+        report.EffectiveFullScanComplete = report.FullScanComplete;
+        report.TaskComplete = report.ValidLevelStop || (completed && (report.FullScanExpected
+            ? report.FullScanComplete : !modern || report.FullScanComplete
+                || report.MaxItemsSetting > 0 && report.LastQueued == report.MaxItemsSetting
+                || !overlapMode));
         report.QuickAcceptCount = cellTimings.Count(x => x.QuickAccept == true);
-        report.QuickRejectCount = cellTimings.Count(x => x.QuickAccept == false);
+        report.Recovery = MeasureRecovery(events);
+        report.QuickRejectCount = cellTimings.Count(x => x.QuickAccept == false && x.QuickRejectReason != "disabled");
         report.AcceptGateReasons = cellTimings
             .Where(x => !string.IsNullOrWhiteSpace(x.AcceptGateReason))
             .GroupBy(x => x.AcceptGateReason!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
-        report.PostScrollAdaptiveAcceptCount = cellTimings.Count(x => string.Equals(x.PostScrollAcceptMode, "AdaptiveAfterScroll", StringComparison.OrdinalIgnoreCase));
-        report.PostScrollSafeAcceptCount = cellTimings.Count(x => string.Equals(x.PostScrollAcceptMode, "Safe", StringComparison.OrdinalIgnoreCase));
+        report.PostScrollAdaptiveAcceptCount = cellTimings.Count(x => x.PostScrollFirstCell && string.Equals(x.PostScrollAcceptMode, "AdaptiveAfterScroll", StringComparison.OrdinalIgnoreCase));
+        report.PostScrollSafeAcceptCount = cellTimings.Count(x => x.PostScrollFirstCell && string.Equals(x.PostScrollAcceptMode, "Safe", StringComparison.OrdinalIgnoreCase));
         report.BeforeMinAcceptGateCount = cellTimings.Count(x => string.Equals(x.AcceptGateReason, "before_min_accept", StringComparison.OrdinalIgnoreCase));
         report.FloorWaitLimitedCount = cellTimings.Count(x => x.FloorWaitLimitedMs is > 0.5);
         report.PanelFloorModes = cellTimings
@@ -514,10 +568,79 @@ public static class ScanBenchmark
         report.CaptureCellTimingPerSecond = Rate(report.CellTimingCount, report.CaptureDurationSeconds);
         report.CaptureQueuedPerSecond = Rate(report.LastQueued, report.CaptureDurationSeconds);
         report.CompletedPerSecond = Rate(report.LastCompleted, report.DurationSeconds);
+        report.TimingExclusion = TimingExclusion(lines, report, out var timingBackend);
+        report.TimingBackend = timingBackend;
         report.QueuedPerSecond = Rate(report.LastQueued, report.DurationSeconds);
         report.CaptureLimited = IsCaptureLimited(report);
 
         return report;
+    }
+
+    private sealed class RecoveryMetrics
+    {
+        public Dictionary<string, int> Counts { get; } = new();
+        public Dictionary<string, Stats> Stages { get; } = new();
+    }
+
+    private static RecoveryMetrics MeasureRecovery(IReadOnlyList<ScanEvent> events)
+    {
+        var result = new RecoveryMetrics();
+        var retries = new List<double>();
+        var transitions = new List<double>();
+        var retryStarts = new Dictionary<(int Row, int Column), DateTime>();
+        DateTime? row = null;
+        static (int, int)? Address(ScanEvent e)
+        {
+            var m = Regex.Match(e.Detail, @"\bcol=(\d+)/");
+            return TryReadEventInt(e, "logicalRow", out var r) && m.Success
+                && int.TryParse(m.Groups[1].Value, out var c) ? (r, c) : null;
+        }
+        var observedNoMove = false;
+        int transactions = 0, movedAfterWait = 0;
+        foreach (var e in events)
+        {
+            switch (e.Kind)
+            {
+                case "PANEL_STALE_RETRY" or "PANEL_CAPTURE_RETRY" or "PANEL_SESSION_RETRY":
+                    if (Address(e) is { } cell) retryStarts.TryAdd(cell, e.Timestamp);
+                    break;
+                case "CELL_TIMING" when retryStarts.Count > 0:
+                    if (Address(e) is { } completed && retryStarts.Remove(completed, out var retry))
+                        retries.Add((e.Timestamp - retry).TotalMilliseconds);
+                    break;
+                case "OVERLAP_ROW_SCANNED" or "OVERLAP_ROW_DEFERRED_AFTER_PANEL_TIMEOUT": row = e.Timestamp; break;
+                case "ROW_SCROLL_START": observedNoMove = false; break;
+                case "ROW_SCROLL_NO_MOVE_CONFIRMED" when !observedNoMove:
+                    observedNoMove = true;
+                    transactions++;
+                    break;
+                case "OVERLAP_SCROLL_ACCEPTED":
+                    if (row.HasValue) transitions.Add((e.Timestamp - row.Value).TotalMilliseconds);
+                    if (observedNoMove) movedAfterWait++;
+                    row = null;
+                    observedNoMove = false;
+                    break;
+            }
+        }
+        result.Counts["unfinished_panel_retries"] = retryStarts.Count;
+        result.Counts["scroll_transactions_with_no_move_sample"] = transactions;
+        result.Counts["scroll_moved_after_wait"] = movedAfterWait;
+        foreach (var key in new[] { "PANEL_STALE_RETRY", "PANEL_CAPTURE_RETRY", "PANEL_BLANK_RETRY",
+            "PANEL_SESSION_RETRY", "PANEL_SELECTION_REFRESH_TIMEOUT", "ROW_RESUME_SELECTION_REFRESH", "SCAN_PACING", "PANEL_DETAIL_SHADOW", "PANEL_DETAIL_CHECK" })
+            result.Counts[key.ToLowerInvariant() + "_count"] = events.Count(x => x.Kind == key);
+        result.Counts["panel_detail_accepted_count"] = events.Count(e => e.Kind == "PANEL_DETAIL_CHECK"
+            && e.Detail.Contains("accepted=True", StringComparison.Ordinal));
+        var checkpoints = events.Where(e => e.Kind == "SCAN_CHECKPOINT").ToArray();
+        result.Stages["snapshot_ms"] = Stats.From(checkpoints.Select(e => ReadEventDouble(e, "snapshotMs")).OfType<double>());
+        result.Stages["journal_total_ms"] = Stats.From(checkpoints.TakeLast(1).Select(e => ReadEventDouble(e, "journalTotalMs")).OfType<double>());
+        result.Stages["retry_to_cell_done_ms"] = Stats.From(retries);
+        result.Stages["row_done_to_handoff_ms"] = Stats.From(transitions);
+        var timings = events.Where(x => x.Kind == "CELL_TIMING").ToArray();
+        foreach (var (key, name) in new[] { ("moveMs", "move_ms"), ("clickMs", "click_ms"),
+            ("clickToReadyMs", "click_to_ready_ms"), ("initialWaitMs", "initial_wait_ms"),
+            ("frameWaitMs", "dxgi_acquire_ms"), ("sharedReads", "shared_selection_reads") })
+            result.Stages[name] = Stats.From(timings.Select(x => ReadEventDouble(x, key)).OfType<double>());
+        return result;
     }
 
     private static List<ScanEvent> ParseEvents(IEnumerable<string> lines)
@@ -965,9 +1088,49 @@ public static class ScanBenchmark
             }
         }
 
-        var scannedRows = events.Count(x => x.Kind == "OVERLAP_ROW_SCANNED");
-        var missingRows = totalRows is null ? 0 : Math.Max(0, totalRows.Value - scannedRows);
-        return new OverlapTraversalSummary(totalRows, scannedRows, missingRows, completed && missingRows == 0);
+        var observed = events.Where(e => e.Kind == "INVENTORY_END_OBSERVED").ToList();
+        if (observed.Count == 1 && TryReadEventInt(observed[0], "totalRows", out var actualRows))
+            totalRows = actualRows;
+        var scanned = new HashSet<int>();
+        var consistent = observed.Count <= 1;
+        foreach (var e in events.Where(e => e.Kind == "OVERLAP_ROW_SCANNED"))
+            if (!TryReadEventInt(e, "logicalRow", out var row) || row < 1 || row > totalRows || !scanned.Add(row))
+                consistent = false;
+        int missing = totalRows is null ? 0 : Math.Max(0, totalRows.Value - scanned.Count);
+        return new OverlapTraversalSummary(totalRows, scanned.Count, missing,
+            completed && consistent && (totalRows > 0 || totalRows == 0 && events.Any(e => e.Kind == "EMPTY_GRID_CONFIRMED")) && missing == 0);
+    }
+
+    private static bool ValidateCoverage(IReadOnlyList<ScanEvent> events,
+        IReadOnlyDictionary<int, (int Row, int Column)> positions, ScanReport report)
+    {
+        var end = events.Where(e => e.Kind == "INVENTORY_END_OBSERVED").ToArray();
+        if (end.Length != 1 || !TryReadEventInt(end[0], "count", out var total) || total != report.LastVisited)
+            return false;
+        if (total == 0) return report.TotalLogicalRows == 0 && report.LastCompleted == 0
+            && positions.Count == 0 && events.Any(e => e.Kind == "EMPTY_GRID_CONFIRMED"
+                && TryReadEventInt(e, "samples", out var samples) && samples >= 3)
+            && !events.Any(e => e.Kind is "CELL_CLICK" or "ITEM_FILTERED" or "ROW_SCROLL_TICK");
+        if (events.Any(e => e.Kind == "ITEM_TARGET_VERIFICATION" && e.Detail.Contains("kind=SingleDisc"))
+            && (total != 1 || !events.Any(e => e.Kind == "SINGLE_DISC_SELECTED"))) return false;
+        if (total < 1
+            || !TryReadEventInt(end[0], "lastRowColumns", out var tail) || tail is < 1 or > 9
+            || (report.TotalLogicalRows - 1) * 9 + tail != total || positions.Count != report.LastCompleted)
+            return false;
+        var covered = new HashSet<int>();
+        int previous = 0;
+        for (int i = 1; i <= positions.Count; i++)
+        {
+            if (!positions.TryGetValue(i, out var cell)) return false;
+            int ordinal = (cell.Row - 1) * 9 + cell.Column;
+            if (ordinal <= previous || ordinal > total || !covered.Add(ordinal)) return false;
+            previous = ordinal;
+        }
+        foreach (var e in events.Where(e => e.Kind == "ITEM_FILTERED"))
+            if (!TryReadEventInt(e, "logicalRow", out var row) || row < 1
+                || !TryReadEventInt(e, "column", out var col) || col is < 1 or > 9
+                || (row - 1) * 9 + col > total || !covered.Add((row - 1) * 9 + col)) return false;
+        return covered.Count == total;
     }
 
     private static DateTime? ParseCaptureEndTime(IReadOnlyList<string> lines)
@@ -989,9 +1152,10 @@ public static class ScanBenchmark
     {
         var empty = new Dictionary<int, (int Row, int Column)>();
         if (!lines.Any(line => Regex.IsMatch(line, @"SelectionAnchorMode=(Verify|Strict)\b"))
-            || events.Any(e => e.Kind is "WHEEL_ANCHOR_FALLBACK" or "WHEEL_ANCHOR_CONFLICT" or "ROW_SCROLL_OVERSHOT_BLOCKED")) return empty;
+            || events.Any(e => e.Kind is "WHEEL_ANCHOR_CONFLICT" or "ROW_SCROLL_OVERSHOT_BLOCKED")) return empty;
         var verifiedTargets = events.Where(e => e.Kind == "ITEM_TARGET_VERIFICATION"
                 && (e.Detail.Contains("kind=ChangedText", StringComparison.Ordinal)
+                    || e.Detail.Contains("kind=SingleDisc", StringComparison.Ordinal)
                     || e.Detail.Contains("kind=IdenticalNeighborRoundTrip", StringComparison.Ordinal)))
             .Select(e => TryReadEventInt(e, "index", out var i) ? i : 0).ToHashSet();
         var positions = new Dictionary<int, (int Row, int Column)>();
@@ -999,22 +1163,47 @@ public static class ScanBenchmark
         var currentTop = 1;
         var anchorTop = 0;
         var wheelTop = 0;
+        var advance = 1;
+        var covered = false;
+        var fallback = false;
         foreach (var e in events)
         {
+            if (e.Kind == "WHEEL_ANCHOR_FALLBACK")
+            {
+                if (fallback || !e.Detail.Contains("reason=release_anchor_unavailable")
+                    || !TryReadEventInt(e, "fromTop", out var top) || top != currentTop) return empty;
+                fallback = true;
+            }
             if (e.Kind == "WHEEL_ANCHOR_DECISION")
             {
-                if (!e.Detail.Contains("source=anchor", StringComparison.Ordinal)
-                    || !TryReadEventInt(e, "rowsAdvanced", out var rows) || rows != 1
+                var verified = fallback
+                    ? e.Detail.Contains("source=fallback") && e.Detail.Contains("reason=verified_overlap_one_row")
+                        && e.Detail.Contains("rowsAdvanced=1")
+                    : e.Detail.Contains("source=anchor", StringComparison.Ordinal);
+                fallback = false;
+                if (!verified
+                    || !TryReadEventInt(e, "rowsAdvanced", out advance) || advance is < 1 or > 2
+                    || (advance == 2 && !e.Detail.Contains("reason=verified_two_row_recovery", StringComparison.Ordinal))
                     || !TryReadEventInt(e, "fromTop", out anchorTop) || anchorTop != currentTop) return empty;
             }
             else if (e.Kind == "ROW_SCROLL_DONE")
             {
-                if (!TryReadEventInt(e, "fromTop", out wheelTop) || wheelTop != currentTop || anchorTop != currentTop) return empty;
+                if (!TryReadEventInt(e, "fromTop", out wheelTop) || wheelTop != currentTop || anchorTop != currentTop
+                    || !TryReadEventInt(e, "rowsAdvanced", out var moved) || moved != advance) return empty;
+                covered = false;
+            }
+            else if (e.Kind == "OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED")
+            {
+                if (advance != 2 || wheelTop != currentTop || !TryReadEventInt(e, "fromTop", out var from)
+                    || from != currentTop || !TryReadEventInt(e, "coveredThrough", out var last) || last != from + 2)
+                    return empty;
+                covered = true;
             }
             else if (e.Kind == "OVERLAP_SCROLL_ACCEPTED")
             {
                 if (!TryReadEventInt(e, "fromTop", out var from) || !TryReadEventInt(e, "toTop", out var to)
-                    || from != currentTop || to != currentTop + 1 || anchorTop != currentTop || wheelTop != currentTop) return empty;
+                    || from != currentTop || to != currentTop + advance || anchorTop != currentTop || wheelTop != currentTop
+                    || (advance == 2 && !covered)) return empty;
                 currentTop = to;
             }
             else if (e.Kind == "CELL_TIMING" && TryReadEventInt(e, "index", out var index)
@@ -1044,11 +1233,11 @@ public static class ScanBenchmark
             else if (!used.Add((row, col))) return empty;
             positions[index] = (row, col);
         }
-        return positions;
+        return fallback ? empty : positions;
     }
 
     private static ExportStats ReadExportStats(string exportFile, IReadOnlySet<int> verifiedIdenticalNeighborIndices,
-        IReadOnlyDictionary<int, (int Row, int Column)> verifiedPositions)
+        IReadOnlyDictionary<int, (int Row, int Column)> verifiedPositions, IReadOnlySet<int> skipped)
     {
         if (!File.Exists(exportFile))
         {
@@ -1064,6 +1253,8 @@ public static class ScanBenchmark
                 return new ExportStats(null, 0, 0, 0, 0, 0, 0, 0, 0);
             }
 
+            var previousIndex = 0;
+            var indicesValid = true;
             var itemCount = 0;
             var fingerprints = new Dictionary<string, int>(StringComparer.Ordinal);
             var firstIndices = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1077,19 +1268,26 @@ public static class ScanBenchmark
             foreach (var item in document.RootElement.EnumerateArray())
             {
                 itemCount++;
+                var export = item.Deserialize<DriveDiscExport>(JsonDefaults.Read);
+                if (export is null) return default;
+                var index = export.Index;
+                var expected = previousIndex + 1;
+                while (skipped.Contains(expected)) expected++;
+                indicesValid &= index == expected && new DriveDiscLevel(export.Level, export.MaxLevel).Matches(export.Rarity)
+                    && !string.IsNullOrWhiteSpace(export.Name) && export.SubStats is not null;
                 var fingerprint = ExportFingerprint(item);
                 var alreadySeen = fingerprints.ContainsKey(fingerprint);
                 if (alreadySeen)
                 {
-                    var adjacent = string.Equals(previousFingerprint, fingerprint, StringComparison.Ordinal);
-                    var verifiedAdjacent = adjacent && verifiedIdenticalNeighborIndices.Contains(itemCount);
+                    var adjacent = index == previousIndex + 1 && string.Equals(previousFingerprint, fingerprint, StringComparison.Ordinal);
+                    var verifiedAdjacent = adjacent && verifiedIdenticalNeighborIndices.Contains(index);
                     if (verifiedAdjacent)
                     {
                         verifiedAdjacentDuplicates++;
                     }
                     // Adjacent identical items need neighbor round-trip evidence even with a verified position.
                     else if (!adjacent
-                        && verifiedPositions.TryGetValue(itemCount, out var position)
+                        && verifiedPositions.TryGetValue(index, out var position)
                         && verifiedPositions.TryGetValue(firstIndices[fingerprint], out var firstPosition)
                         && position != firstPosition)
                     {
@@ -1102,9 +1300,9 @@ public static class ScanBenchmark
                 }
 
                 fingerprints[fingerprint] = fingerprints.TryGetValue(fingerprint, out var count) ? count + 1 : 1;
-                firstIndices.TryAdd(fingerprint, itemCount);
+                firstIndices.TryAdd(fingerprint, index);
+                previousIndex = index;
                 previousFingerprint = fingerprint;
-                var export = item.Deserialize<DriveDiscExport>(JsonDefaults.Read);
                 if (export is not null)
                 {
                     var issues = DriveDiscSlotSafety.Validate(export, rules);
@@ -1137,7 +1335,7 @@ public static class ScanBenchmark
                 unverifiedDuplicates,
                 slotOutOfRange,
                 slotMainStatViolation,
-                slotFixedValueViolation);
+                slotFixedValueViolation, indicesValid);
         }
         catch
         {
@@ -1158,11 +1356,7 @@ public static class ScanBenchmark
     {
         if (!string.IsNullOrWhiteSpace(terminalExportFile))
         {
-            var terminalCandidate = Path.Combine(scanDirectory, Path.GetFileName(terminalExportFile));
-            if (File.Exists(terminalCandidate))
-            {
-                return terminalCandidate;
-            }
+            return Path.Combine(scanDirectory, Path.GetFileName(terminalExportFile));
         }
 
         var complete = Path.Combine(scanDirectory, "export.json");
@@ -1391,6 +1585,10 @@ public static class ScanBenchmark
         Write(prefix, "post_scroll_selection_only_blocked_count", report.PostScrollSelectionOnlyBlockedCount);
         Write(prefix, "weak_panel_change_blocked_count", report.WeakPanelChangeBlockedCount);
         Write(prefix, "quick_accept_count", report.QuickAcceptCount);
+        foreach (var (key, count) in report.Recovery.Counts)
+            Write(prefix, key, count);
+        foreach (var (key, stats) in report.Recovery.Stages)
+            WriteStats(prefix, key, stats);
         Write(prefix, "quick_reject_count", report.QuickRejectCount);
         Write(prefix, "quick_accept_rate_percent", Percent(report.QuickAcceptCount, Math.Max(1, report.QuickAcceptCount + report.QuickRejectCount)));
         Write(prefix, "panel_stable_source_panel_count", report.PanelStablePanelCount);
@@ -1413,6 +1611,8 @@ public static class ScanBenchmark
         Write(prefix, "overlap_confirmed_two_row_accept_count", report.OverlapConfirmedTwoRowAcceptCount);
         Write(prefix, "overlap_hard_stop_count", report.OverlapHardStopCount);
         Write(prefix, "full_scan_expected", report.FullScanExpected.ToString(CultureInfo.InvariantCulture).ToLowerInvariant());
+        Write(prefix, "traversal_complete", report.TraversalComplete.ToString().ToLowerInvariant());
+        Write(prefix, "terminal_recorded", report.HasTerminal.ToString().ToLowerInvariant());
         Write(prefix, "full_scan_complete", report.FullScanComplete.ToString(CultureInfo.InvariantCulture).ToLowerInvariant());
         Write(prefix, "effective_full_scan_complete", report.EffectiveFullScanComplete.ToString(CultureInfo.InvariantCulture).ToLowerInvariant());
         Write(prefix, "missing_logical_rows_count", report.OverlapMissingLogicalRowsCount);
@@ -1598,7 +1798,7 @@ public static class ScanBenchmark
         Write("diagnosis", "safe_band", report.UnsafeVisualRow2ClickCount > 0 ? "risk: middle visual row 2 clicks present" : "ok");
         Write("acceptance", "no_incomplete_roi", report.IncompleteRoiCount == 0 ? "pass" : "fail");
         Write("acceptance", "no_error_files", report.ErrorFileCount == 0 ? "pass" : "fail");
-        Write("acceptance", "export_consistency", ExportMatchesCompleted(report) is false ? "risk" : "pass");
+        Write("acceptance", "export_consistency", report.ExportConsistent ? "pass" : "fail");
         Write("acceptance", "no_export_duplicates", report.ExportUnverifiedDuplicateCount == 0 ? "pass" : "fail");
         Write("acceptance", "slot_safety", report.SlotSafetyPass ? "pass" : "fail");
         Write("acceptance", "backlog_not_saturated", IsBacklogSaturated(report) ? "risk" : "pass");
@@ -1608,10 +1808,10 @@ public static class ScanBenchmark
         var nativeEdgeActive = string.Equals(report.RowAdvanceMode, "NativeEdgeClick", StringComparison.OrdinalIgnoreCase);
         Write("acceptance", "native_edge_no_stop", !nativeEdgeActive ? "skip" : report.NativeEdgeClickStopCount == 0 ? "pass" : "fail");
         Write("acceptance", "native_edge_no_wheel_tick", !nativeEdgeActive ? "skip" : report.NativeEdgeWheelTickConflictCount == 0 ? "pass" : "fail");
-        var validNonLevel15Stop = report.EffectiveFullScanComplete
-            && string.Equals(report.TerminationCode, "non_level_15_stop", StringComparison.OrdinalIgnoreCase);
+        var validNonLevel15Stop = report.ValidLevelStop;
         Write("acceptance", "overlap_no_missing_rows", !report.FullScanExpected || validNonLevel15Stop ? "skip" : report.OverlapMissingLogicalRowsCount == 0 ? "pass" : "fail");
-        Write("acceptance", "full_scan_complete", !report.FullScanExpected ? "skip" : report.EffectiveFullScanComplete ? "pass" : "fail");
+        Write("acceptance", "task_complete", report.TaskComplete ? "pass" : "fail");
+        Write("acceptance", "full_scan_complete", !report.FullScanExpected || validNonLevel15Stop ? "skip" : report.FullScanComplete ? "pass" : "fail");
         Write("acceptance", "strict_one_way_scroll", report.RowScrollOvershotCount == 0
             && report.RowScrollRecoveryAcceptedCount == 0
             && report.RowScrollStrictStopCount == 0
@@ -1713,26 +1913,7 @@ public static class ScanBenchmark
         return count is not null && seconds is > 0.000001 ? count.Value / seconds.Value : null;
     }
 
-    private static bool? ExportMatchesCompleted(ScanReport report)
-    {
-        if (report.ExportItemCount is null || report.LastCompleted is null)
-        {
-            return null;
-        }
-
-        if (report.ExportItemCount.Value == report.LastCompleted.Value)
-        {
-            return true;
-        }
-
-        if (report.LastQueued is not null)
-        {
-            var expectedExportCount = Math.Max(0, report.LastQueued.Value - report.ErrorFileCount - report.Non15FileCount);
-            return report.ExportItemCount.Value == expectedExportCount;
-        }
-
-        return false;
-    }
+    private static bool ExportMatchesCompleted(ScanReport report) => report.ExportConsistent;
 
     private static void WriteSuiteStats(string metric, IEnumerable<double?> values)
     {
@@ -1799,8 +1980,7 @@ public static class ScanBenchmark
         }
 
         var exportMatchesCompleted = ExportMatchesCompleted(report);
-        var validNonLevel15Stop = report.EffectiveFullScanComplete
-            && string.Equals(report.TerminationCode, "non_level_15_stop", StringComparison.OrdinalIgnoreCase);
+        var validNonLevel15Stop = report.ValidLevelStop;
         return report.LastFailed == 0
             && report.WheelAnchorConflictCount == 0
             && (!report.AnchorShadow || report.WheelAnchorDisagreementCount == 0)
@@ -1826,7 +2006,7 @@ public static class ScanBenchmark
             && report.UnsafeVisualRow2ClickCount == 0
             && report.OverlapHardStopCount == 0
             && (report.Partial != true || validNonLevel15Stop)
-            && (!report.FullScanExpected || report.EffectiveFullScanComplete)
+            && report.TaskComplete
             && exportMatchesCompleted != false;
     }
 
@@ -1854,6 +2034,8 @@ public static class ScanBenchmark
 
     private sealed class ScanReport
     {
+        public string? TimingBackend { get; set; }
+        public string TimingExclusion { get; set; } = "";
         public string SelectionAnchorMode { get; set; } = "Off";
         public int WheelAnchorConflictCount { get; set; }
         public int WheelAnchorFallbackCount { get; set; }
@@ -1940,6 +2122,7 @@ public static class ScanBenchmark
         public int PostScrollSelectionOnlyBlockedCount { get; set; }
         public int WeakPanelChangeBlockedCount { get; set; }
         public int QuickAcceptCount { get; set; }
+        public RecoveryMetrics Recovery { get; set; } = new();
         public int QuickRejectCount { get; set; }
         public int PanelStablePanelCount { get; set; }
         public int PanelStableTextCoreCount { get; set; }
@@ -1962,6 +2145,11 @@ public static class ScanBenchmark
         public int OverlapScannedLogicalRowsCount { get; set; }
         public int OverlapMissingLogicalRowsCount { get; set; }
         public bool FullScanExpected { get; set; }
+        public bool TraversalComplete { get; set; }
+        public bool HasTerminal { get; set; }
+        public bool ValidLevelStop { get; set; }
+        public bool ExportConsistent { get; set; }
+        public bool TaskComplete { get; set; }
         public bool FullScanComplete { get; set; }
         public bool EffectiveFullScanComplete { get; set; }
         public int RowScrollOvershotCount { get; set; }
@@ -1982,11 +2170,12 @@ public static class ScanBenchmark
         public int TargetVerificationUnknownCount { get; set; }
         public int TargetSelectionEvidenceMissingCount { get; set; }
         public int TargetSelectionUnderStableCount { get; set; }
-        public bool TargetVerificationConsistent => TargetVerificationEventCount == 0
+        public bool PositionEvidenceValid { get; set; } = true;
+        public bool TargetVerificationConsistent => PositionEvidenceValid && (TargetVerificationEventCount == 0
             || (TargetVerificationUnknownCount == 0
                 && TargetSelectionEvidenceMissingCount == 0
                 && TargetSelectionUnderStableCount == 0
-                && LastCompleted == TargetVerificationEventCount);
+                && LastCompleted == TargetVerificationEventCount));
         public int OcrDrainStartCount { get; set; }
         public int OcrDrainDoneCount { get; set; }
         public int OcrDrainRemainingCount { get; set; }
@@ -2115,7 +2304,7 @@ public static class ScanBenchmark
         int UnverifiedDuplicateCount,
         int SlotOutOfRangeCount,
         int SlotMainStatViolationCount,
-        int SlotFixedValueViolationCount);
+        int SlotFixedValueViolationCount, bool IndicesValid = false);
 
     private readonly record struct OverlapTraversalSummary(int? TotalRows, int ScannedRows, int MissingRows, bool FullScanComplete);
 

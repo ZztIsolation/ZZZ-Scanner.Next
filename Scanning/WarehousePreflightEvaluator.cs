@@ -23,6 +23,7 @@ public readonly record struct WarehouseHeaderProbeResult(
     bool UsedNormalizedImage,
     string NormalizedText)
 {
+    internal bool SeparateCount { get; init; }
     public bool InventoryCountDetected => InventoryCount.HasValue && InventoryCapacity.HasValue;
 }
 
@@ -45,63 +46,51 @@ internal sealed record WarehouseMonitorPlan(
     Rectangle ConfirmationListGridRect,
     Rectangle ConfirmationDetailPanelRect,
     Point ConfirmationDriveDiscOffset,
-    Size DriveDiscStep);
+    Size DriveDiscStep,
+    WarehouseRecovery Recovery);
 
 public static class WarehousePreflightEvaluator
 {
     private const string WarehouseTitle = "驱动仓库";
     private static readonly Regex InventoryCountPattern = new(
-        @"(?<current>\d{1,4})\s*/\s*(?<capacity>\d{2,4})",
+        @"(?<!\d)(?<current>\d{1,4})\s*/\s*(?<capacity>\d{2,4})(?!\d)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    public static CaptureHealthResult EvaluateCaptureHealth(Bitmap image)
+    public static CaptureHealthResult EvaluateCaptureHealth(Bitmap image) =>
+        EvaluateCaptureHealth(image.Size, image.GetPixel);
+
+    internal static CaptureHealthResult EvaluateCaptureHealth(CapturedFrame frame) =>
+        EvaluateCaptureHealth(frame.Size, frame.GetPixel);
+
+    private static CaptureHealthResult EvaluateCaptureHealth(Size size, Func<int, int, Color> read)
     {
-        if (image.Width <= 0 || image.Height <= 0)
-        {
+        if (size.Width <= 0 || size.Height <= 0)
             return new CaptureHealthResult(false, 0, 0, 0, 100, 0, 0);
-        }
 
-        var stepX = Math.Max(1, image.Width / 192);
-        var stepY = Math.Max(1, image.Height / 108);
-        var values = new List<int>();
-        var dark = 0;
-        var bright = 0;
-        var edges = 0;
-        var edgePairs = 0;
-
-        for (var y = 0; y < image.Height; y += stepY)
+        var stepX = Math.Max(1, size.Width / 192);
+        var stepY = Math.Max(1, size.Height / 108);
+        var columns = (size.Width - 1) / stepX + 1;
+        var values = new List<int>(columns * ((size.Height - 1) / stepY + 1));
+        int dark = 0, bright = 0, edges = 0, edgePairs = 0;
+        // Read each pixel once. Compare the left and upper samples instead
+        // of reading the right and lower neighbours again via GDI.
+        for (int y = 0; y < size.Height; y += stepY)
+        for (int x = 0; x < size.Width; x += stepX)
         {
-            for (var x = 0; x < image.Width; x += stepX)
+            var current = Luminance(read(x, y));
+            if (current <= 4) dark++;
+            else if (current >= 251) bright++;
+            if (x > 0)
             {
-                var current = Luminance(image.GetPixel(x, y));
-                values.Add(current);
-                if (current <= 4)
-                {
-                    dark++;
-                }
-                else if (current >= 251)
-                {
-                    bright++;
-                }
-
-                if (x + stepX < image.Width)
-                {
-                    edgePairs++;
-                    if (Math.Abs(current - Luminance(image.GetPixel(x + stepX, y))) >= 18)
-                    {
-                        edges++;
-                    }
-                }
-
-                if (y + stepY < image.Height)
-                {
-                    edgePairs++;
-                    if (Math.Abs(current - Luminance(image.GetPixel(x, y + stepY))) >= 18)
-                    {
-                        edges++;
-                    }
-                }
+                edgePairs++;
+                if (Math.Abs(current - values[^1]) >= 18) edges++;
             }
+            if (y > 0)
+            {
+                edgePairs++;
+                if (Math.Abs(current - values[^columns]) >= 18) edges++;
+            }
+            values.Add(current);
         }
 
         var mean = values.Count == 0 ? 0 : values.Average();
@@ -150,16 +139,20 @@ public static class WarehousePreflightEvaluator
         int? inventoryCount = null;
         int? inventoryCapacity = null;
         var match = InventoryCountPattern.Match(normalized);
-        if (match.Success
+        if (match.Success && !match.NextMatch().Success
             && int.TryParse(match.Groups["current"].Value, out var current)
             && int.TryParse(match.Groups["capacity"].Value, out var capacity)
-            && current >= 0
-            && current <= capacity
-            && capacity >= policy.MinimumInventoryCapacity
+            // A clipped /300 or /30 cannot establish the end of a four-digit warehouse.
+            && capacity >= Math.Max(1000, policy.MinimumInventoryCapacity)
             && capacity <= policy.MaximumInventoryCapacity)
         {
-            inventoryCount = current;
-            inventoryCapacity = capacity;
+            var allowedOverflow = Math.Min(Math.Max(0, policy.MaximumInventoryOverflow), capacity / 2);
+            var maxAllowedCurrent = Math.Min(policy.MaximumInventoryCapacity, capacity + allowedOverflow);
+            if (current >= 0 && current <= maxAllowedCurrent)
+            {
+                inventoryCount = current;
+                inventoryCapacity = capacity;
+            }
         }
 
         return new WarehouseHeaderProbeResult(
@@ -260,12 +253,18 @@ public static class WarehousePreflightEvaluator
             horizontalLineScore);
     }
 
-    public static WarehouseMonitorSignature CreateMonitorSignature(Bitmap image, IReadOnlyList<Rectangle> regions)
+    public static WarehouseMonitorSignature CreateMonitorSignature(Bitmap image, IReadOnlyList<Rectangle> regions) =>
+        CreateMonitorSignature(image.Size, image.GetPixel, regions);
+
+    internal static WarehouseMonitorSignature CreateMonitorSignature(CapturedFrame image, IReadOnlyList<Rectangle> regions) =>
+        CreateMonitorSignature(image.Size, image.GetPixel, regions);
+
+    private static WarehouseMonitorSignature CreateMonitorSignature(Size size, Func<int, int, Color> read, IReadOnlyList<Rectangle> regions)
     {
         var samples = new List<int>(regions.Count * 48);
         foreach (var region in regions)
         {
-            var rect = ClampRectangle(region, image.Size);
+            var rect = ClampRectangle(region, size);
             if (rect.IsEmpty)
             {
                 continue;
@@ -279,7 +278,7 @@ public static class WarehousePreflightEvaluator
                 for (var column = 0; column < 12; column++)
                 {
                     var x = rect.Left + Math.Min(rect.Width - 1, (int)Math.Round((column + 0.5) * rect.Width / 12));
-                    local[index++] = Luminance(image.GetPixel(x, y));
+                    local[index++] = Luminance(read(x, y));
                 }
             }
 
@@ -338,7 +337,7 @@ public static class WarehousePreflightEvaluator
             {
                 '【' or '〔' or '（' or '(' => '[',
                 '】' or '〕' or '）' or ')' => ']',
-                '／' => '/',
+                '／' or '｜' or '|' or '\\' => '/',
                 _ => character
             });
         }

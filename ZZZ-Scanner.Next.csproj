@@ -10,15 +10,16 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
-    <Version>1.0.53</Version>
-    <AssemblyVersion>1.0.53.0</AssemblyVersion>
-    <FileVersion>1.0.53.0</FileVersion>
+    <Version>1.0.54</Version>
+    <AssemblyVersion>1.0.54.0</AssemblyVersion>
+    <FileVersion>1.0.54.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Remove="Launcher\**\*.cs" />
     <Compile Remove="Tests\**\*.cs" />
     <Compile Remove="Experiments\**\*.cs" />
+    <EmbeddedResource Include="scripts\rc-evidence-versions.json" LogicalName="rc-evidence-versions.json" />
     <None Remove="Launcher\**\*" />
     <None Remove="Tests\**\*" />
     <None Remove="Experiments\**\*" />

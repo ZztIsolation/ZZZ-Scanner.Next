@@ -217,8 +217,9 @@ internal static partial class Program
         try
         {
             const string item = "{\"名称\":\"啄木鸟电音\",\"槽位\":1,\"品质\":\"S\",\"等级\":15,\"最大等级\":15,\"主属性\":{\"生命值\":2200},\"副属性\":[]}";
-            File.WriteAllText(Path.Combine(directory, "export.json"), $"[{item},{item.Replace("啄木鸟电音", "自由蓝调")},{item}]");
-            int Run(string mode = "Verify", string targetKind = "ChangedText", int toTop = 2, bool fallback = false, bool duplicateCell = false)
+            static string Indexed(string json, int i) => json.Insert(1, $"\"序号\":{i},");
+            File.WriteAllText(Path.Combine(directory, "export.json"), $"[{Indexed(item,1)},{Indexed(item.Replace("啄木鸟电音", "自由蓝调"),2)},{Indexed(item,3)}]");
+            int Run(string mode = "Verify", string targetKind = "ChangedText", int toTop = 2, bool fallback = false, bool duplicateCell = false, bool verifiedRecovery = false)
             {
                 var events = new List<string>
                 {
@@ -234,6 +235,11 @@ internal static partial class Program
                     "SCAN_TERMINAL: visited=3, queued=3, completed=3, failed=0, partial=False, terminationCode=, exportFile=export.json"
                 };
                 if (fallback) events.Add("WHEEL_ANCHOR_FALLBACK: reason=fixture");
+                if (verifiedRecovery)
+                {
+                    events[4] = "WHEEL_ANCHOR_DECISION: fromTop=1, rowsAdvanced=1, source=fallback, reason=verified_overlap_one_row";
+                    events.Insert(4, "WHEEL_ANCHOR_FALLBACK: fromTop=1, reason=release_anchor_unavailable, legacyDecision=OneRow");
+                }
                 var lines = new[]
                 {
                     "[2026-11-25T00:00:00Z] Start scan. RowAdvanceMode=WheelVerified, MaxItems=200, OcrWorkers=1, OcrBatchSize=1, OcrQueueCapacity=4, OcrIntraOpThreads=1",
@@ -251,8 +257,10 @@ internal static partial class Program
             AssertEqual(1, Run(targetKind: "Unverified"));
             AssertEqual(1, Run(toTop: 3));
             AssertEqual(1, Run(fallback: true));
+            AssertEqual(0, Run(verifiedRecovery: true));
+            AssertEqual(1, Run(verifiedRecovery: true, toTop: 3));
             AssertEqual(1, Run(duplicateCell: true));
-            File.WriteAllText(Path.Combine(directory, "export.json"), $"[{item},{item},{item}]");
+            File.WriteAllText(Path.Combine(directory, "export.json"), $"[{Indexed(item,1)},{Indexed(item,2)},{Indexed(item,3)}]");
             var firstPairLines = new List<string>
             {
                 "[2026-11-25T00:00:00Z] Start scan. RowAdvanceMode=WheelVerified, MaxItems=3, OcrWorkers=1, OcrBatchSize=1, OcrQueueCapacity=4, OcrIntraOpThreads=1",
@@ -284,7 +292,7 @@ internal static partial class Program
     private static Task TestSelectionAnchorIdenticalItemsAsync()
     {
         var traversal = new VerifiedInventoryTraversal(9);
-        var guard = new ScanController.DuplicateGuard(9);
+        var guard = new DuplicateGuard(9);
         var identical = new DriveDiscExport { Name = "同属性测试盘", Slot = 3, Level = 0 };
         // Multiple consecutive identical rows must retain every distinct verified inventory cell,
         // provided each adjacent repeat carries neighbor round-trip evidence.
@@ -303,19 +311,19 @@ internal static partial class Program
         AssertTrue(traversal.Capture(5, 3, 1) is null, "fallback invalidates later absolute positions");
         traversal.Advance(3, 1, true);
         AssertTrue(traversal.Capture(6, 3, 1) is null, "a later successful step does not restore lost provenance");
-        var adjacentGuard = new ScanController.DuplicateGuard(9);
+        var adjacentGuard = new DuplicateGuard(9);
         var adjacentTraversal = new VerifiedInventoryTraversal(9);
         var other = new DriveDiscExport { Name = "另一件盘", Slot = 3, Level = 0 };
         var repeated = new DriveDiscExport { Name = "同属性测试盘", Slot = 3, Level = 0 };
         AssertTrue(adjacentGuard.Observe(repeated, TargetVerificationKind.ChangedText, out _, adjacentTraversal.Capture(1, 1, 1)));
         AssertTrue(!adjacentGuard.Observe(repeated, TargetVerificationKind.ChangedText, out _, adjacentTraversal.Capture(1, 1, 2)),
             "a verified position does not prove the detail panel refreshed for an adjacent identical item");
-        var spacedGuard = new ScanController.DuplicateGuard(9);
+        var spacedGuard = new DuplicateGuard(9);
         AssertTrue(spacedGuard.Observe(repeated, TargetVerificationKind.ChangedText, out _, adjacentTraversal.Capture(1, 1, 1)));
         AssertTrue(spacedGuard.Observe(other, TargetVerificationKind.ChangedText, out _, adjacentTraversal.Capture(1, 1, 2)));
         AssertTrue(spacedGuard.Observe(repeated, TargetVerificationKind.ChangedText, out _, adjacentTraversal.Capture(1, 1, 3)),
             "non-adjacent identical items at distinct verified cells are kept");
-        var legacy = new ScanController.DuplicateGuard(9);
+        var legacy = new DuplicateGuard(9);
         AssertTrue(legacy.Observe(identical, TargetVerificationKind.ChangedText, out _));
         AssertTrue(!legacy.Observe(identical, TargetVerificationKind.ChangedText, out _), "unverified repeated content remains guarded");
         var invalidJump = new VerifiedInventoryTraversal(9);
@@ -327,6 +335,11 @@ internal static partial class Program
     private static Task TestSelectionAnchorTopAsync()
     {
         AssertTrue(TopAnchorPolicy.IsNoMovementAtTop(2, 0, 2, true));
+        var thumb = new ScanController.ScrollbarThumbProbe(true, -1, 14, 20, 7);
+        AssertTrue(!TopAnchorPolicy.AtTrackStart(default, 0));
+        AssertTrue(!TopAnchorPolicy.AtTrackStart(thumb with { EndY = 1 }, -1));
+        AssertTrue(!TopAnchorPolicy.AtTrackStart(thumb, -2));
+        AssertTrue(TopAnchorPolicy.AtTrackStart(thumb, -1));
         AssertTrue(!TopAnchorPolicy.IsNoMovementAtTop(3, 0, 2, true), "a downshifted anchor proves upward movement, not top");
         AssertTrue(!TopAnchorPolicy.IsNoMovementAtTop(2, 0, 2, false), "swallowed wheel input away from top cannot prove top");
         AssertTrue(!TopAnchorPolicy.IsNoMovementAtTop(2, 0, 1, true), "one stable sample is insufficient");

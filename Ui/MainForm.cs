@@ -345,12 +345,9 @@ public sealed class MainForm : Form
                 async () => await _controller.ScanAsync(options, NoOpScanProgress.Instance, _scanCancellation.Token),
                 _scanCancellation.Token);
             SetOutputDirectory(result.OutputDirectory);
-            _statusLabel.Text = $"完成：输出 {result.Items.Count} 条，失败 {result.Failed} 条";
-            MessageBox.Show(
-                $"扫描完成，输出 {result.Items.Count} 条，失败 {result.Failed} 条。",
-                Text,
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+            _statusLabel.Text = result.Outcome.Message(result.Items.Count, result.Failed);
+            MessageBox.Show(_statusLabel.Text, Text, MessageBoxButtons.OK,
+                result.Outcome.TaskComplete ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
         catch (OperationCanceledException)
         {
@@ -358,6 +355,7 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
+            if (ex is ScanSessionDiagnosticException session) SetOutputDirectory(session.TerminalSnapshot.OutputDirectory);
             _statusLabel.Text = "扫描异常";
             MessageBox.Show(ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }

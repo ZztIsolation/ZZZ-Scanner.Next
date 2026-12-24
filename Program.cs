@@ -46,6 +46,29 @@ static partial class Program
             return true;
         }
 
+        if (string.Equals(args[0], "--recover-scan", StringComparison.OrdinalIgnoreCase))
+        {
+            if (args.Length != 2)
+            {
+                Console.Error.WriteLine("Usage: ZZZ-Scanner.Next.exe --recover-scan <scan-dir>");
+                exitCode = 2;
+                return true;
+            }
+            try
+            {
+                var recovered = ScanCheckpoint.Recover(Path.GetFullPath(args[1]), out var source);
+                Console.WriteLine($"recovery_source={source}");
+                Console.WriteLine($"partial_export={recovered}");
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException
+                or UnauthorizedAccessException or ArgumentException)
+            {
+                Console.Error.WriteLine($"恢复失败，原始文件已保留。{ex.Message}");
+                exitCode = 1;
+            }
+            return true;
+        }
+
         if (string.Equals(args[0], "--scan-benchmark", StringComparison.OrdinalIgnoreCase))
         {
             if (args.Length < 2)
@@ -261,6 +284,7 @@ static partial class Program
         Console.WriteLine($"capture_suite.rounds={rounds}");
         Console.WriteLine($"capture_suite.max_items={maxItems}");
 
+        var suiteExit = 0;
         foreach (var suiteCase in cases)
         {
             var caseRoot = Path.Combine(suiteRoot, suiteCase.Name);
@@ -286,10 +310,10 @@ static partial class Program
                 Console.WriteLine($"capture_suite.{suiteCase.Name}.round_{round}_scan_dir={scanDirectory}");
             }
 
-            ScanBenchmark.RunStabilitySuite(caseRoot);
+            suiteExit = Math.Max(suiteExit, ScanBenchmark.RunStabilitySuite(caseRoot));
         }
 
-        return 0;
+        return suiteExit;
     }
 
     private static IReadOnlyList<CaptureSuiteCase> BuildCaptureSuiteCases(string mode, string suiteProfile)
@@ -425,6 +449,7 @@ static partial class Program
 
     private static int RunScanOnce(string[] args)
     {
+        var sessionDirectory = "";
         NativeMethods.TryEnablePerMonitorDpiAwareness();
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         ApplicationConfiguration.Initialize();
@@ -458,19 +483,9 @@ static partial class Program
             });
 
             var controller = new ScanController(ScanProfileFile.Load(), WikiData.Load());
-            var result = controller.ScanAsync(options, progress, cts.Token).GetAwaiter().GetResult();
-            var runResult = new ScanRunResult
-            {
-                Success = result.Failed == 0,
-                Status = result.Failed == 0 ? "completed" : "completed_with_errors",
-                OutputDirectory = result.OutputDirectory,
-                ExportFile = result.ExportFile,
-                Items = result.Items.Count,
-                Visited = result.Visited,
-                Queued = result.Queued,
-                Completed = result.Completed,
-                Failed = result.Failed
-            };
+            var result = controller.ScanAsync(options, progress, cts.Token, dir => sessionDirectory = dir).GetAwaiter().GetResult();
+            var runResult = ScanRunResultFactory.FromSession(result);
+            Console.WriteLine($"status={runResult.Status}; partial={runResult.Partial}; reason={runResult.TerminationCode}");
             var resultFile = WriteScanRunResult(runResult);
             Console.WriteLine($"output_dir={result.OutputDirectory}");
             Console.WriteLine($"export_file={result.ExportFile}");
@@ -480,7 +495,7 @@ static partial class Program
             Console.WriteLine($"completed={result.Completed}");
             Console.WriteLine($"failed={result.Failed}");
             Console.WriteLine($"result_file={resultFile}");
-            return result.Failed == 0 ? 0 : 1;
+            return result.Outcome.ExitCode;
         }
         catch (OperationCanceledException)
         {
@@ -488,7 +503,8 @@ static partial class Program
             {
                 Success = false,
                 Status = "canceled",
-                OutputDirectory = FindLatestScanDirectory(),
+                Partial = true, TerminationCode = "scan_cancelled",
+                OutputDirectory = sessionDirectory,
                 Error = "Scan canceled."
             });
             Console.Error.WriteLine("Scan canceled.");
@@ -497,7 +513,7 @@ static partial class Program
         }
         catch (Exception ex)
         {
-            var resultFile = WriteScanRunResult(ScanRunResultFactory.FromFailure(ex, FindLatestScanDirectory()));
+            var resultFile = WriteScanRunResult(ScanRunResultFactory.FromFailure(ex, sessionDirectory));
             Console.Error.WriteLine(ex);
             Console.Error.WriteLine($"result_file={resultFile}");
             return 1;
@@ -633,7 +649,8 @@ static partial class Program
         var selectionAnchorMode = ReadOption(args, "--selection-anchor");
         if (!string.IsNullOrWhiteSpace(selectionAnchorMode)) command.SelectionAnchorMode = SelectionAnchorModeResolver.Parse(selectionAnchorMode);
         command.AnchorForceActive |= args.Contains("--anchor-force-active");
-        if (TryReadIntOption(args, "--debug-inventory-count-delta", out var inventoryDelta)) command.DebugInventoryCountDelta = Math.Clamp(inventoryDelta, 0, 999);
+        command.DebugUnknownCount = args.Contains("--debug-unknown-count");
+        if (TryReadIntOption(args, "--debug-inventory-count-delta", out var inventoryDelta)) command.DebugInventoryCountDelta = Math.Clamp(inventoryDelta, -999, 999);
         if (!string.IsNullOrWhiteSpace(rowAdvanceMode))
         {
             if (TryParseRowAdvanceMode(rowAdvanceMode, out var parsedRowAdvanceMode))
@@ -922,6 +939,7 @@ static partial class Program
             SelectionAnchorMode = command.SelectionAnchorMode,
             AnchorForceActive = command.AnchorForceActive,
             DebugInventoryCountDelta = command.DebugInventoryCountDelta,
+            DebugUnknownCount = command.DebugUnknownCount,
             MaxItems = Math.Max(0, command.MaxItems),
             BringToFront = command.BringToFront,
             StopAtNonLevel15 = command.StopAtNonLevel15,
@@ -1149,21 +1167,6 @@ static partial class Program
             // The console output still reports the scan outcome if the sidecar cannot be written.
             return "";
         }
-    }
-
-    private static string FindLatestScanDirectory()
-    {
-        var scansDirectory = Path.Combine(AppContext.BaseDirectory, "Scans");
-        if (!Directory.Exists(scansDirectory))
-        {
-            return "";
-        }
-
-        return Directory.EnumerateDirectories(scansDirectory)
-            .Select(path => new DirectoryInfo(path))
-            .OrderByDescending(info => info.LastWriteTimeUtc)
-            .Select(info => info.FullName)
-            .FirstOrDefault() ?? "";
     }
 
     private static int RunFastOcrMergeIndexes(string outputFile, IEnumerable<string> inputFiles)

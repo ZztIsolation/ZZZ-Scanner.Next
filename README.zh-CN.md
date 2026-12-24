@@ -358,10 +358,25 @@ Scans\YYYY-MM-DD-HH-mm-ss-fff-p<process>-<random>\
 | 文件 | 用途 |
 | --- | --- |
 | <code>export.json</code> | 清洗后的驱动盘记录，用于导入计算器 |
+| <code>export.partial.json</code> | 遇到非满级正常停止或中断时保留的部分结果 |
+| <code>scan-summary.json</code> | 本次扫描的结束原因、数量核对和识别统计 |
+| <code>verified-items.jsonl</code> 和 <code>checkpoint.partial.json</code> | 逐件记录与定期保存的快照 |
+| <code>failed-items/</code> | 未识别物品的位置、错误说明及可用的局部截图 |
 | <code>scan.log</code> | 程序版本、选项、进度、安全事件、回退与错误 |
 | <code>ocr_diagnostics.csv</code> | 每个 ROI 的耗时和 OCR 诊断 |
 | <code>*.error.txt</code> | 某一件驱动盘失败时的详细原因 |
 | <code>*.non15.txt</code> | 导致正常停止的第一件非 15 级驱动盘 |
+
+按数量上限结束时，扫描器会正常保存 `export.json`，文件只包含本次读取的物品。
+通过 Helper 导入计算器时，达到上限、遇到非满级、识别失败或中途停止都会保留未扫到的旧盘。
+即使已开启清理，完整扫描未找到符合条件的物品时也不会清空仓库。
+
+可见副属性缺少名称或数值时，扫描器会重试该件。仍无法确认时，保留已识别的物品并继续扫描，结果标为部分完成。
+开启遇到非 15 级停止时，只检查选中品质的驱动盘。停止件经等级复核后不计入导出。
+
+若程序意外退出且没有导出文件，确认扫描进程已结束，再运行
+`ZZZ-Scanner.Next.exe --recover-scan "<本次扫描目录>"`。恢复结果保存在
+`export.recovered.partial.json`。命令会核对逐件记录和快照，缺少等级、属性等必要数据的记录不会被自动补齐。命令不会控制游戏或覆盖已有恢复文件。部分结果可能缺少物品，请勿用来覆盖整个仓库。
 
 开启可选诊断模式后，还可能生成 shadow ROI 图片、调试截图、Fast OCR CSV、
 资源使用指标和视觉配置元数据。

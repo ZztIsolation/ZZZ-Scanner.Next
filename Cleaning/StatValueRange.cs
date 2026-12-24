@@ -62,8 +62,8 @@ public sealed class StatValueRange : IEnumerable<string>
     {
         var rounded = Math.Round(value, 1);
         return rounded % 1 == 0
-            ? $"{(int)rounded}%"
-            : $"{rounded:F1}%";
+            ? ((int)rounded).ToString(CultureInfo.InvariantCulture) + "%"
+            : rounded.ToString("F1", CultureInfo.InvariantCulture) + "%";
     }
 }
 

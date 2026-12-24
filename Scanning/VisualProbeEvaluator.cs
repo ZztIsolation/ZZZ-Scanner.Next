@@ -100,26 +100,38 @@ internal static class SelectionVisualProbe
             return [];
         }
 
-        var bandX = Math.Min(EdgeBandPixels, Math.Max(1, image.Width / 3));
-        var bandY = Math.Min(EdgeBandPixels, Math.Max(1, image.Height / 3));
-        var samples = new List<int>();
-        for (var y = 0; y < image.Height; y += SampleStride)
+        var width = image.Width;
+        var height = image.Height;
+        if (image.PixelFormat != PixelFormat.Format32bppArgb)
+            return Sample(width, height, image.GetPixel);
+        var data = image.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, image.PixelFormat);
+        try
         {
-            for (var x = 0; x < image.Width; x += SampleStride)
-            {
-                if (x >= bandX && x < image.Width - bandX
-                    && y >= bandY && y < image.Height - bandY)
-                {
-                    continue;
-                }
-
-                var color = image.GetPixel(x, y);
-                samples.Add((color.R * 299 + color.G * 587 + color.B * 114) / 1000);
-                samples.Add(Math.Max(0, ((color.R + color.G) / 2) - color.B));
-            }
+            return Sample(width, height, (x, y) => Color.FromArgb(
+                System.Runtime.InteropServices.Marshal.ReadInt32(data.Scan0, y * data.Stride + x * 4)));
         }
+        finally { image.UnlockBits(data); }
+    }
 
-        return samples.ToArray();
+    public static int[] CreateSamples(CapturedFrame frame) => Sample(frame.Width, frame.Height, frame.GetPixel);
+
+    private static int[] Sample(int width, int height, Func<int, int, Color> read)
+    {
+        var bandX = Math.Min(EdgeBandPixels, Math.Max(1, width / 3));
+        var bandY = Math.Min(EdgeBandPixels, Math.Max(1, height / 3));
+        int Steps(int length) => (length + SampleStride - 1) / SampleStride;
+        int Interior(int length, int band) => Math.Max(0, Steps(length - band) - Steps(band));
+        var samples = new int[2 * (Steps(width) * Steps(height) - Interior(width, bandX) * Interior(height, bandY))];
+        var index = 0;
+        for (var y = 0; y < height; y += SampleStride)
+        for (var x = 0; x < width; x += SampleStride)
+        {
+            if (x >= bandX && x < width - bandX && y >= bandY && y < height - bandY) continue;
+            var color = read(x, y);
+            samples[index++] = (color.R * 299 + color.G * 587 + color.B * 114) / 1000;
+            samples[index++] = Math.Max(0, ((color.R + color.G) / 2) - color.B);
+        }
+        return samples;
     }
 
     public static int MeasureLocalizedMovement(
@@ -131,22 +143,26 @@ internal static class SelectionVisualProbe
             return int.MaxValue;
         }
 
-        var differences = new int[before.Count];
-        for (var index = 0; index < differences.Length; index++)
+        // The edge probe produces bytes. Count the top quartile exactly without
+        // allocating and sorting thousands of differences on every frame.
+        Span<int> bins = stackalloc int[256];
+        bins.Clear();
+        for (var i = 0; i < before.Count; i++)
         {
-            differences[index] = Math.Abs(before[index] - after[index]);
+            var delta = Math.Abs((long)before[i] - after[i]);
+            if (delta > 255) return int.MaxValue;
+            bins[(int)delta]++;
         }
-
-        Array.Sort(differences);
-        var retained = Math.Max(1, differences.Length / 4);
-        var start = differences.Length - retained;
-        var sum = 0L;
-        for (var index = start; index < differences.Length; index++)
+        var retained = Math.Max(1, before.Count / 4);
+        var remaining = retained;
+        long sum = 0;
+        for (var d = bins.Length - 1; d >= 0 && remaining > 0; d--)
         {
-            sum += differences[index];
+            var take = Math.Min(bins[d], remaining);
+            sum += (long)take * d;
+            remaining -= take;
         }
-
-        return (int)Math.Min(int.MaxValue, sum / retained);
+        return (int)(sum / retained);
     }
 }
 
@@ -202,35 +218,6 @@ internal sealed class PanelTargetEvidenceGate
         return Stable;
     }
 
-    public bool CanPromote(
-        bool allowSelectionEvidence,
-        bool postScrollFirstCell,
-        bool selectionRoundTripReady,
-        out string blockedReason)
-    {
-        if (!Stable)
-        {
-            blockedReason = Changed ? "selection_change_not_stable" : "no_selection_change";
-            return false;
-        }
-
-        if (!selectionRoundTripReady)
-        {
-            blockedReason = postScrollFirstCell
-                ? "post_scroll_first_cell"
-                : "identical_neighbor_roundtrip_required";
-            return false;
-        }
-
-        if (!allowSelectionEvidence)
-        {
-            blockedReason = "retry_or_recover_context";
-            return false;
-        }
-
-        blockedReason = "";
-        return true;
-    }
 }
 
 public static class FirstPairBootstrapTiming
@@ -303,7 +290,8 @@ internal static class ScrollTopResetCoordinator
         Action<ScrollTopResetTrace>? trace,
         CancellationToken token,
         Func<int, CancellationToken, Task>? delayAsync = null,
-        Func<bool>? captureTopPosition = null)
+        Func<bool>? captureTopPosition = null,
+        Func<bool>? isLastSampleFresh = null)
     {
         ArgumentNullException.ThrowIfNull(captureTopPixel);
         ArgumentNullException.ThrowIfNull(wheelUp);
@@ -323,34 +311,44 @@ internal static class ScrollTopResetCoordinator
         async Task<bool> ProbeAsync(string phase, int batch)
         {
             var stableMatches = 0;
-            for (var sample = 1; sample <= ProbeSampleCount; sample++)
+            var freshSamples = 0;
+            var maxAttempts = ProbeSampleCount * 3;
+            for (var attempt = 1; freshSamples < ProbeSampleCount && attempt <= maxAttempts; attempt++)
             {
                 token.ThrowIfCancellationRequested();
                 lastActual = captureTopPixel();
                 probeSamples++;
+                var fresh = isLastSampleFresh?.Invoke() ?? true;
                 var colorMatched = IsTopColor(lastActual, expectedColor, tolerance);
                 var positionMatched = captureTopPosition?.Invoke() == true;
                 var matched = colorMatched || positionMatched;
-                var matchReason = positionMatched
-                    ? "thumb_geometry"
-                    : colorMatched
-                        ? "top_color"
-                        : "none";
-                stableMatches = matched ? stableMatches + 1 : 0;
+                var matchReason = !fresh
+                    ? "cached_frame"
+                    : positionMatched
+                        ? "thumb_geometry"
+                        : colorMatched
+                            ? "top_color"
+                            : "none";
+                if (fresh)
+                {
+                    freshSamples++;
+                    stableMatches = matched ? stableMatches + 1 : 0;
+                }
+
                 lastStableMatches = stableMatches;
                 trace?.Invoke(new ScrollTopResetTrace(
                     ScrollTopResetTraceKind.Probe,
                     phase,
                     batch,
                     wheelTicks,
-                    sample,
+                    fresh ? freshSamples : attempt,
                     wheelTicks,
                     topClicks,
                     stableMatches,
                     lastActual,
                     expectedColor,
                     tolerance,
-                    matched,
+                    fresh && matched,
                     0,
                     stopwatch.ElapsedMilliseconds,
                     matchReason));
@@ -359,7 +357,7 @@ internal static class ScrollTopResetCoordinator
                     return true;
                 }
 
-                if (sample < ProbeSampleCount)
+                if (freshSamples < ProbeSampleCount && attempt < maxAttempts)
                 {
                     await delayAsync(ProbeSampleDelayMilliseconds, token);
                 }
@@ -871,10 +869,13 @@ internal readonly record struct RowScrollObservation(
     RowAdvanceEvidence Evidence,
     int FrameDistance,
     int? ScrollbarPixelDelta = null,
-    int? AnchorRowsAdvanced = null)
+    int? AnchorRowsAdvanced = null,
+    bool IsNewFrame = true,
+    bool CaptureInterrupted = false)
 {
-    public bool Stable => FrameDistance <= RowScrollCoordinator.StableFrameTolerance;
-    public bool ConfirmedZeroMovement => Stable
+    public bool Stable => !CaptureInterrupted && FrameDistance <= RowScrollCoordinator.StableFrameTolerance;
+    public bool ConfirmedZeroMovement => IsNewFrame
+        && Stable
         && Evidence.Decision == RowAdvanceDecision.NoMove
         && Evidence.MovedDistance <= RowAdvanceEvaluator.MovementTolerance
         && (ScrollbarPixelDelta == 0 || AnchorRowsAdvanced == 0);
@@ -908,6 +909,8 @@ internal static class RowScrollReleasePolicy
     {
         provisionalEvidence = result.Evidence;
         if (result.Outcome != RowScrollCoordinatorOutcome.AmbiguousStop
+            || result.Observation.CaptureInterrupted
+            || !result.Observation.IsNewFrame
             || !result.Evidence.Strong
             || !string.Equals(
                 result.Evidence.Reason,
@@ -933,6 +936,8 @@ internal static class RowScrollCoordinator
 {
     public const int MaximumSamplesPerTick = 3;
     public const int MaximumSettleMilliseconds = 500;
+    internal static int EffectiveSettleBudget(int requested) =>
+        Math.Clamp(requested, MaximumSettleMilliseconds, 950);
     public const int StableFrameTolerance = 4;
     public const int MinimumPartialMovementDistance = 12;
 
@@ -943,13 +948,22 @@ internal static class RowScrollCoordinator
         Func<int, CancellationToken, Task> issueWheelAsync,
         Func<int, int, RowScrollPhase, CancellationToken, Task<RowScrollObservation>> captureObservationAsync,
         Action<RowScrollCoordinatorTrace>? trace,
-        CancellationToken token)
+        CancellationToken token,
+        int settleBudgetMs = MaximumSettleMilliseconds,
+        int recoveryMs = 0,
+        int quietWindowMs = 0,
+        Func<long>? elapsedMilliseconds = null,
+        bool endProbe = false)
     {
         ArgumentNullException.ThrowIfNull(issueWheelAsync);
         ArgumentNullException.ThrowIfNull(captureObservationAsync);
         maximumTicks = Math.Clamp(maximumTicks, 1, 2);
         settlePollMilliseconds = Math.Max(1, settlePollMilliseconds);
-        var maximumSettleSamples = Math.Max(1, (int)Math.Ceiling(MaximumSettleMilliseconds / (double)settlePollMilliseconds));
+        settleBudgetMs = EffectiveSettleBudget(settleBudgetMs);
+        recoveryMs = Math.Clamp(recoveryMs, 0, 400);
+        quietWindowMs = Math.Clamp(quietWindowMs, 0, 2200);
+        var limitMs = quietWindowMs + settleBudgetMs + recoveryMs;
+        var maximumSettleSamples = Math.Max(1, (int)Math.Ceiling(limitMs / (double)settlePollMilliseconds));
         RowScrollObservation lastObservation = default;
         var totalSettleSamples = 0;
         var settleWatch = new System.Diagnostics.Stopwatch();
@@ -957,6 +971,7 @@ internal static class RowScrollCoordinator
         for (var tick = 1; tick <= maximumTicks; tick++)
         {
             token.ThrowIfCancellationRequested();
+            var retryBlocked = false;
             await issueWheelAsync(tick, token);
             RowAdvanceDecision? consecutiveDecision = null;
             var consecutiveFrames = 0;
@@ -966,6 +981,31 @@ internal static class RowScrollCoordinator
             {
                 token.ThrowIfCancellationRequested();
                 lastObservation = await captureObservationAsync(tick, sample, RowScrollPhase.FastProbe, token);
+                retryBlocked |= lastObservation.CaptureInterrupted || ScrollRecovery.HasMovement(lastObservation);
+                if (lastObservation.CaptureInterrupted)
+                {
+                    consecutiveDecision = null;
+                    consecutiveFrames = 0;
+                    enterSettle = true;
+                    break;
+                }
+                if (!lastObservation.IsNewFrame)
+                {
+                    trace?.Invoke(new RowScrollCoordinatorTrace(
+                        tick,
+                        sample,
+                        RowScrollPhase.FastProbe,
+                        lastObservation,
+                        sample == MaximumSamplesPerTick ? "enter_settle_cached" : "cached_frame_skip"));
+                    if (sample == MaximumSamplesPerTick)
+                    {
+                        enterSettle = true;
+                        break;
+                    }
+
+                    continue;
+                }
+
                 var evidence = lastObservation.Evidence;
 
                 if (IsConfirmedOvershot(lastObservation))
@@ -1032,51 +1072,77 @@ internal static class RowScrollCoordinator
             var consecutiveStableNoMove = 0;
             settleWatch.Start();
             var settlePhaseWatch = System.Diagnostics.Stopwatch.StartNew();
+            var startMs = elapsedMilliseconds?.Invoke() ?? 0;
+            var responsiveSamples = 0;
+            var lastResponseMs = -1L;
+            var deadlineMs = settleBudgetMs + recoveryMs;
             for (var settleSample = 1; settleSample <= maximumSettleSamples; settleSample++)
             {
                 token.ThrowIfCancellationRequested();
                 totalSettleSamples++;
                 lastObservation = await captureObservationAsync(tick, settleSample, RowScrollPhase.Settle, token);
+                var elapsed = elapsedMilliseconds is null ? settlePhaseWatch.ElapsedMilliseconds : elapsedMilliseconds() - startMs;
+                if (!retryBlocked && ScrollRecovery.HasMovement(lastObservation) && quietWindowMs > 0)
+                    // A delayed first response needs a full animation budget of its own.
+                    deadlineMs = (int)Math.Min(limitMs, elapsed + settleBudgetMs + recoveryMs);
+                retryBlocked |= lastObservation.CaptureInterrupted || ScrollRecovery.HasMovement(lastObservation)
+                    || lastObservation.ScrollbarPixelDelta is not null and not 0;
                 var evidence = lastObservation.Evidence;
 
-                if (evidence.Decision is RowAdvanceDecision.OneRow or RowAdvanceDecision.TwoRows)
-                {
-                    consecutiveStableNoMove = 0;
-                    if (IsConfirmedOvershot(lastObservation))
-                    {
-                        trace?.Invoke(new RowScrollCoordinatorTrace(
-                            tick,
-                            settleSample,
-                            RowScrollPhase.Settle,
-                            lastObservation,
-                            "accept_overshot_for_block"));
-                        settleWatch.Stop();
-                        return Result(RowScrollCoordinatorOutcome.Accepted, tick, settleSample, RowScrollPhase.Settle, lastObservation);
-                    }
-
-                    ObservePositive(lastObservation, ref consecutiveDecision, ref consecutiveFrames);
-                    if (CanAccept(lastObservation, consecutiveFrames, acceptMode))
-                    {
-                        trace?.Invoke(new RowScrollCoordinatorTrace(tick, settleSample, RowScrollPhase.Settle, lastObservation, "accept_settled"));
-                        settleWatch.Stop();
-                        return Result(RowScrollCoordinatorOutcome.Accepted, tick, settleSample, RowScrollPhase.Settle, lastObservation);
-                    }
-                }
-                else if (lastObservation.ConfirmedZeroMovement)
+                if (lastObservation.CaptureInterrupted)
                 {
                     consecutiveDecision = null;
-                    consecutiveFrames = 0;
-                    consecutiveStableNoMove++;
+                    consecutiveFrames = consecutiveStableNoMove = 0;
                 }
-                else
+                else if (lastObservation.IsNewFrame)
                 {
-                    consecutiveDecision = null;
-                    consecutiveFrames = 0;
-                    consecutiveStableNoMove = 0;
+                    if (evidence.Decision is RowAdvanceDecision.OneRow or RowAdvanceDecision.TwoRows)
+                    {
+                        consecutiveStableNoMove = 0;
+                        if (IsConfirmedOvershot(lastObservation))
+                        {
+                            trace?.Invoke(new RowScrollCoordinatorTrace(
+                                tick,
+                                settleSample,
+                                RowScrollPhase.Settle,
+                                lastObservation,
+                                "accept_overshot_for_block"));
+                            settleWatch.Stop();
+                            return Result(RowScrollCoordinatorOutcome.Accepted, tick, settleSample, RowScrollPhase.Settle, lastObservation);
+                        }
+
+                        ObservePositive(lastObservation, ref consecutiveDecision, ref consecutiveFrames);
+                        if (CanAccept(lastObservation, consecutiveFrames, acceptMode))
+                        {
+                            trace?.Invoke(new RowScrollCoordinatorTrace(tick, settleSample, RowScrollPhase.Settle, lastObservation, "accept_settled"));
+                            settleWatch.Stop();
+                            return Result(RowScrollCoordinatorOutcome.Accepted, tick, settleSample, RowScrollPhase.Settle, lastObservation);
+                        }
+                    }
+                    else if (lastObservation.ConfirmedZeroMovement)
+                    {
+                        consecutiveDecision = null;
+                        consecutiveFrames = 0;
+                        consecutiveStableNoMove++;
+                        if (lastObservation.FrameDistance > 0 && lastObservation.ScrollbarPixelDelta == 0)
+                        {
+                            responsiveSamples++;
+                            lastResponseMs = elapsed;
+                        }
+                    }
+                    else
+                    {
+                        consecutiveDecision = null;
+                        consecutiveFrames = 0;
+                        consecutiveStableNoMove = 0;
+                    }
                 }
 
+                var quiet = !retryBlocked && consecutiveStableNoMove >= 3;
+                var waitForResponse = quietWindowMs > 0 && !retryBlocked;
                 var settleTimedOut = settleSample == maximumSettleSamples
-                    || settlePhaseWatch.ElapsedMilliseconds >= MaximumSettleMilliseconds;
+                    || (waitForResponse ? elapsed >= quietWindowMs
+                        : elapsed >= deadlineMs || (quiet && elapsed >= settleBudgetMs));
                 if (!settleTimedOut)
                 {
                     trace?.Invoke(new RowScrollCoordinatorTrace(
@@ -1084,11 +1150,26 @@ internal static class RowScrollCoordinator
                         settleSample,
                         RowScrollPhase.Settle,
                         lastObservation,
-                        "settle_resample"));
+                        lastObservation.IsNewFrame ? "settle_resample" : "settle_cached_skip"));
                     continue;
                 }
 
-                if (consecutiveStableNoMove >= 3 && lastObservation.ConfirmedZeroMovement)
+                var retryProven = quietWindowMs == 0 || (elapsed >= quietWindowMs
+                    && responsiveSamples >= 2 && lastResponseMs >= elapsed - 350
+                    && lastObservation.ScrollbarPixelDelta == 0);
+                // At the end of the track the list stretches and springs back. A return
+                // to the original anchor and thumb is not permission for another tick.
+                if (endProbe && maximumTicks == 1 && consecutiveStableNoMove >= 3
+                    && lastObservation.ConfirmedZeroMovement && lastObservation.AnchorRowsAdvanced == 0
+                    && lastObservation.ScrollbarPixelDelta == 0)
+                {
+                    trace?.Invoke(new RowScrollCoordinatorTrace(tick, settleSample, RowScrollPhase.Settle,
+                        lastObservation, "verify_track_end_after_settle"));
+                    settleWatch.Stop();
+                    return Result(RowScrollCoordinatorOutcome.NoMovementStop, tick, settleSample,
+                        RowScrollPhase.Settle, lastObservation);
+                }
+                if (quiet && lastObservation.ConfirmedZeroMovement && (tick == maximumTicks || retryProven))
                 {
                     var action = tick < maximumTicks
                         ? "retry_after_full_no_move_window"
@@ -1283,6 +1364,18 @@ public static class PanelCaptureGate
             elapsedMilliseconds,
             strongChangeTolerance,
             minimumReliableChangeMilliseconds);
+
+    public static bool RequiresNeighborRoundTripForFinalFrame(
+        bool hasPreviousPanelSignatures,
+        bool selectionRoundTripReady,
+        bool selectionAttestedPanel,
+        int finalDistanceFromBaseline,
+        int changeTolerance) =>
+        hasPreviousPanelSignatures
+        && !selectionRoundTripReady
+        && !selectionAttestedPanel
+        && finalDistanceFromBaseline <= changeTolerance;
+
 }
 
 public static class SelectionRefreshWaiter
@@ -1291,19 +1384,31 @@ public static class SelectionRefreshWaiter
         Func<SelectionRefreshObservation> observe,
         int maximumWaitMilliseconds,
         int pollMilliseconds,
-        CancellationToken token)
+        CancellationToken token, Func<long>? activeMilliseconds = null, Func<int>? generation = null,
+        Func<int, CancellationToken, Task>? delay = null)
     {
         ArgumentNullException.ThrowIfNull(observe);
         maximumWaitMilliseconds = Math.Max(1, maximumWaitMilliseconds);
         pollMilliseconds = Math.Max(1, pollMilliseconds);
-        var wait = Stopwatch.StartNew();
+        activeMilliseconds ??= () => Environment.TickCount64;
+        var start = activeMilliseconds();
+        var epoch = generation?.Invoke();
+        var resets = 0;
         var gate = new SelectionRefreshGate(requiredStableFrames: 2);
         var frameCount = 0;
-        while (wait.ElapsedMilliseconds < maximumWaitMilliseconds)
+        while ((activeMilliseconds() - start) < maximumWaitMilliseconds)
         {
             token.ThrowIfCancellationRequested();
             var observation = observe();
             frameCount++;
+            if (generation?.Invoke() != epoch)
+            {
+                if (++resets > 2) break;
+                gate = new SelectionRefreshGate(requiredStableFrames: 2);
+                epoch = generation?.Invoke();
+                start = activeMilliseconds();
+                continue;
+            }
             if (gate.Observe(observation.ChangedFromTarget, observation.StableWithPreviousFrame))
             {
                 return new SelectionRefreshWaitResult(
@@ -1311,16 +1416,16 @@ public static class SelectionRefreshWaiter
                     gate.ChangedFromTarget,
                     gate.StableFrames,
                     frameCount,
-                    wait.Elapsed.TotalMilliseconds);
+                    activeMilliseconds() - start);
             }
 
-            var remainingMilliseconds = maximumWaitMilliseconds - (int)wait.ElapsedMilliseconds;
+            var remainingMilliseconds = maximumWaitMilliseconds - (int)(activeMilliseconds() - start);
             if (remainingMilliseconds <= 0)
             {
                 break;
             }
 
-            await Task.Delay(Math.Min(pollMilliseconds, remainingMilliseconds), token);
+            await (delay ?? Task.Delay)(Math.Min(pollMilliseconds, remainingMilliseconds), token);
         }
 
         return new SelectionRefreshWaitResult(
@@ -1328,7 +1433,7 @@ public static class SelectionRefreshWaiter
             gate.ChangedFromTarget,
             gate.StableFrames,
             frameCount,
-            wait.Elapsed.TotalMilliseconds);
+            activeMilliseconds() - start);
     }
 }
 
@@ -1406,7 +1511,11 @@ public static class VisualProbeEvaluator
         Bitmap image,
         IReadOnlyList<VisualRarityCandidate> candidates,
         IEnumerable<Point> points,
-        RarityProbePolicy? policy = null)
+        RarityProbePolicy? policy = null) =>
+        EvaluateRarity(image.Size, image.GetPixel, candidates, points, policy);
+
+    internal static RarityProbeResult EvaluateRarity(Size size, Func<int, int, Color> pixel,
+        IReadOnlyList<VisualRarityCandidate> candidates, IEnumerable<Point> points, RarityProbePolicy? policy)
     {
         policy ??= new RarityProbePolicy();
         var votes = candidates.ToDictionary(
@@ -1415,9 +1524,9 @@ public static class VisualProbeEvaluator
 
         foreach (var point in points)
         {
-            var x = Math.Clamp(point.X, 0, image.Width - 1);
-            var y = Math.Clamp(point.Y, 0, image.Height - 1);
-            var color = image.GetPixel(x, y);
+            var x = Math.Clamp(point.X, 0, size.Width - 1);
+            var y = Math.Clamp(point.Y, 0, size.Height - 1);
+            var color = pixel(x, y);
             var scores = candidates
                 .Select(candidate => new
                 {
@@ -1474,14 +1583,21 @@ public static class VisualProbeEvaluator
         RowPresenceProbePolicy? policy = null)
     {
         policy ??= new RowPresenceProbePolicy();
-        return EvaluateRelativeTextRowPresence(
-            image.Width,
-            image.Height,
-            image.GetPixel,
-            referenceRoi,
-            candidateRoi,
-            sampleOffset,
-            policy);
+        var width = image.Width;
+        var height = image.Height;
+        if (image.PixelFormat != PixelFormat.Format32bppArgb)
+            return EvaluateRelativeTextRowPresence(width, height, image.GetPixel, referenceRoi, candidateRoi, sampleOffset, policy);
+
+        // Lock once per probe instead of crossing the GDI+ boundary for every sample.
+        // MedianPatchLuminance and EdgeDensity clip all coordinates before calling ReadPixel.
+        var data = image.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            Color ReadPixel(int x, int y) => Color.FromArgb(
+                System.Runtime.InteropServices.Marshal.ReadInt32(data.Scan0, y * data.Stride + x * 4));
+            return EvaluateRelativeTextRowPresence(width, height, ReadPixel, referenceRoi, candidateRoi, sampleOffset, policy);
+        }
+        finally { image.UnlockBits(data); }
     }
 
     internal static RowPresenceProbeResult EvaluateRelativeTextRowPresence(
@@ -1491,6 +1607,8 @@ public static class VisualProbeEvaluator
         Point sampleOffset,
         RowPresenceProbePolicy? policy = null)
     {
+        if (image is BitmapCapturedFrame bitmap)
+            return EvaluateRelativeTextRowPresence(bitmap.BorrowBitmap, referenceRoi, candidateRoi, sampleOffset, policy);
         policy ??= new RowPresenceProbePolicy();
         return EvaluateRelativeTextRowPresence(
             image.Width,
