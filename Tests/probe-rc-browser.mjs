@@ -73,16 +73,20 @@ function build(calculatorRoot) {
   return {chromium,code:bundle.outputFiles[0].text,sources}
 }
 
+// Chromium needs a real loopback origin for local network permission checks,
+// including when reconnecting to the Helper after a page reload.
+const liveOrigin = 'http://127.0.0.1:8787'
+async function withLoopback(navigate) {
+  const server = createServer((req,res)=>res.end('<!doctype html><meta charset=utf-8>'))
+  await new Promise((ok,fail)=>server.once('error',fail).listen(8787,'127.0.0.1',ok))
+  try { await navigate() } finally { server.close() }
+}
+
 async function createPage(browser,code,origin,initial) {
   const page = await browser.newPage({serviceWorkers:'block'})
-  // Give Chromium a real loopback origin for local network permission checks.
-  if (origin === 'http://127.0.0.1:8787') {
-    const server = createServer((req,res)=>res.end('<!doctype html><meta charset=utf-8>'))
-    await new Promise((ok,fail)=>server.once('error',fail).listen(8787,'127.0.0.1',ok))
-    try {
-      await page.route('**/*',route=>route.request().url()===origin+'/'?route.continue():route.abort())
-      await page.goto(origin+'/')
-    } finally { server.close() }
+  if (origin === liveOrigin) {
+    await page.route('**/*',route=>route.request().url()===origin+'/'?route.continue():route.abort())
+    await withLoopback(()=>page.goto(origin+'/'))
   } else {
     await page.route('**/*', route=>route.request().url()===origin+'/'
       ? route.fulfill({contentType:'text/html',body:'<!doctype html><meta charset=utf-8>'}) : route.abort())
@@ -98,7 +102,14 @@ export async function openIsolated(calculatorRoot,origin='http://127.0.0.1:4173'
   const browser = await chromium.launch({headless:true})
   try {
     const page = await createPage(browser,code,origin,seed)
-    return {browser,page,sources}
+    // Reload the same origin and storage without reseeding the test inventory.
+    async function reloadInventory() {
+      if (origin === liveOrigin) await withLoopback(()=>page.reload())
+      else await page.reload()
+      await page.addScriptTag({content:code})
+      await page.evaluate(async()=>{ await accountStore.load(); await store.load() })
+    }
+    return {browser,page,sources,reloadInventory}
   } catch(e) {
     await browser.close()
     throw e

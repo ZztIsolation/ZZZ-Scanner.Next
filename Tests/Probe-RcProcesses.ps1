@@ -9,7 +9,9 @@ param(
     [string]$ReleaseDir = '',
     [string]$ReplayFixture = '',
     [string]$LauncherMinVersion = '1.4.0',
-    [switch]$DelayedFixture
+    [switch]$DelayedFixture,
+    [string]$LiveUpgradeDir = '',
+    [string]$ExpectedExportPath = ''
 )
 $ErrorActionPreference = 'Stop'
 $base = Split-Path $PSScriptRoot
@@ -22,6 +24,14 @@ if ($ReplayFixture -and (!$DelayedFixture -or $ReplayFixture -notmatch '^[a-f0-9
     throw 'ReplayFixture requires -DelayedFixture and a prior isolated fixture run id.'
 }
 if ($DelayedFixture -and $BrowserScript) { throw 'DelayedFixture runs only with the offline client' }
+$clientArgs = @()
+if ($LiveUpgradeDir -or $ExpectedExportPath) {
+    if (!$LiveUpgradeDir -or !$ExpectedExportPath -or !$ReleaseDir -or $BrowserScript) {
+        throw 'Live upgrade requires -ReleaseDir (old), -LiveUpgradeDir (new), -ExpectedExportPath and no custom client.'
+    }
+    $BrowserScript = Join-Path $PSScriptRoot 'probe-rc-upgrade-live.mjs'
+    $clientArgs = @((Resolve-Path -LiteralPath $LiveUpgradeDir).Path, (Resolve-Path -LiteralPath $ExpectedExportPath).Path)
+}
 $client = if ($BrowserScript) { (Resolve-Path -LiteralPath $BrowserScript).Path } else { Join-Path $PSScriptRoot 'probe-rc-processes.mjs' }
 $run = Join-Path $base ('Experiments/1.0.54-rc3.2-e/integration/processes/' + [Guid]::NewGuid().ToString('N'))
 $hostDir = (New-Item -ItemType Directory -Path "$run/host").FullName
@@ -128,6 +138,9 @@ $builds = @{
     bridge=(Get-FileHash "$Calculator/webapp/src/runtime/scanner-bridge.js").Hash
 }
 if ($ReleaseDir) { $builds.releaseManifest = $manifestHash }
+if ($LiveUpgradeDir) {
+    $builds.upgradeManifest = (Get-FileHash -LiteralPath (Join-Path $LiveUpgradeDir 'scanner-manifest-2.0.1.json')).Hash
+}
 $builds | ConvertTo-Json | Set-Content "$run/builds.json"
 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0-windows</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>' | Set-Content "$hostDir/Host.csproj"
 @'
@@ -160,6 +173,8 @@ while (true) {
             "/downloads/zzz-scanner/scanner.zip" => "scanner.zip",
             "/downloads/zzz-scanner/ZZZ-Scanner.Next-win-x64-fdd.zip" => "ZZZ-Scanner.Next-win-x64-fdd.zip",
             "/downloads/zzz-scanner/ZZZ-Scanner.Next-win-x64-self-contained.zip" => "ZZZ-Scanner.Next-win-x64-self-contained.zip",
+            "/downloads/zzz-scanner/upgrade/ZZZ-Scanner.Next-win-x64-fdd.zip" => Path.Combine("upgrade", "ZZZ-Scanner.Next-win-x64-fdd.zip"),
+            "/downloads/zzz-scanner/upgrade/ZZZ-Scanner.Next-win-x64-self-contained.zip" => Path.Combine("upgrade", "ZZZ-Scanner.Next-win-x64-self-contained.zip"),
             _ => null
         };
         if (filename == null) {
@@ -182,7 +197,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     $address = Get-Content "$run/address.txt" -Raw
-    node $client $address $Calculator $run
+    node $client $address $Calculator $run @clientArgs
     if ($LASTEXITCODE) { throw 'Client failed' }
     $installed = @(Get-ChildItem "$run/profile/runtime" -File -Filter 'ZZZ-Scanner.Next.dll' -Recurse)
     if ($installed.Count -ne 1) { throw 'Expected one installed scanner' }

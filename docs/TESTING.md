@@ -1,5 +1,15 @@
 # Testing
 
+## 2.0.1 升级、全仓导入与回退
+
+**此项会接管游戏鼠标。** 只在获准实扫、游戏停在驱动盘仓库且本机 8787 端口空闲时运行。先用同一库存和排序准备可信的自然全仓导出（超过 30 件）。计算器副本需有网页依赖和 Playwright Chromium。旧包目录需包含 `scanner-manifest-1.0.54.json` 及对应的两个 ZIP，新包目录同理。使用已构建的 Helper 1.4.0 DLL。
+
+```powershell
+pwsh -NoProfile -File Tests/Probe-RcProcesses.ps1 -Calculator $calculatorCopy -HelperDll $helperDll -ReleaseDir $release154 -LiveUpgradeDir $release201 -ExpectedExportPath $referenceExport
+```
+
+测试使用随机本地端口的 Helper 处理程序、临时运行目录和全新浏览器上下文。只在测试账户中确认清理。先启动旧版，再升级到新版，第 5 件请求取消，同连接重启并自然扫完，刷新后核对两个账户的 IndexedDB 和当前账户视图。切回旧版后限量扫 30 件，检查前缀和剩余库存，再刷新复核。控制台打印的证据目录中应有 `builds.json`、`upgrade-live.json` 和每轮原始记录。需同时核对宿主退出码与报告。系统安装器、协议注册和线上分发另验。
+
 ## 2026-12-24 1.0.54 最终整合本地试打包复核（未发布）
 
 分支 `release/1.0.54-final`（基于 `origin/main` `05c6a71`，保留冻结 Helper 1.4.0），**当前未提交、未推送、未部署**。本机证据目录位于原工作区忽略路径 `Experiments/1.0.54-release/review-20261224-105720`，本地试打包候选 `ZZZ-Scanner.Next.dll` SHA-256 为 `FA83FF3E7798913FBB18EB19E186DD3F4F243FF557F9C92B4279E4FBDBF43E85`（正式发行须在受控提交后重新构建）。

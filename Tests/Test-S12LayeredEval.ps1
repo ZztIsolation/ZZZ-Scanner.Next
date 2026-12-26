@@ -59,12 +59,12 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedExportPath)) {
 # Resolve r1-dxgi historical trace-manifest.json (read-only source data)
 $manifestPath = ''
 if (-not [string]::IsNullOrWhiteSpace($HistoricalManifestPath)) {
+    if (-not (Test-Path -LiteralPath $HistoricalManifestPath -PathType Leaf)) { throw "-HistoricalManifestPath 指定的 trace-manifest.json 不存在：$HistoricalManifestPath" }
     $manifestPath = (Resolve-Path -LiteralPath $HistoricalManifestPath).Path
 } else {
     $archiveRoots = @()
     if (-not [string]::IsNullOrWhiteSpace($SourceArchiveRoot)) { $archiveRoots += $SourceArchiveRoot }
     $archiveRoots += (Join-Path $dev 'Experiments')
-    $archiveRoots += 'E:\yan1\zzz\ZZZ-Scanner.Next\Experiments'
     $found = @()
     foreach ($root in $archiveRoots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
@@ -72,7 +72,7 @@ if (-not [string]::IsNullOrWhiteSpace($HistoricalManifestPath)) {
         $found += @(Get-ChildItem -Path $glob -File -ErrorAction SilentlyContinue)
     }
     $found = @($found | Sort-Object FullName -Unique)
-    if ($found.Count -ne 1) { throw "需要唯一的 r1-dxgi trace-manifest.json，实际找到 $($found.Count) 个。" }
+    if ($found.Count -ne 1) { throw "需要唯一的 r1-dxgi trace-manifest.json，实际找到 $($found.Count) 个。请用 -HistoricalManifestPath 显式指定 trace-manifest.json，或用 -SourceArchiveRoot 指定归档根目录（其下含 1.0.53-p0-live/20261201-085719/r1-dxgi/*/trace-manifest.json）。" }
     $manifestPath = $found[0].FullName
 }
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash -cne '959D185B631DB0745701277FCFD34C254F64A58A46F0EC79779656F5F4954A22') {
