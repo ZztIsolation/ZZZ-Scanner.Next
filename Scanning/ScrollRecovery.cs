@@ -74,8 +74,10 @@ internal static class FixedTwoRowScrollPolicy
         SelectionAnchorObservation? baselineAnchor,
         ScanController.ScrollbarThumbProbe beforeScrollbar,
         double scrollbarPixelsPerRow,
-        int scrollBottomY) =>
+        int scrollBottomY,
+        bool environmentEligible = true) =>
         allowTwoRows
+        && environmentEligible
         && anchorActive
         && !probeEnd
         && dxgiActive

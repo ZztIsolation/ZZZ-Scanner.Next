@@ -65,6 +65,15 @@ internal static partial class Program
             M3R1StallAsync);
         yield return ("M3 Q2 R1 reversal, generation, and missing-thumb immediate abort",
             M3R1AbortPrecedenceAsync);
+
+        yield return ("S3.1 Uneven pace: similar non-identical disc accepts locally via 2-frame text review",
+            S31UnevenSimilarAcceptsLocallyAsync);
+        yield return ("S3.1 Uneven pace: identical distance=0 still forces round-trip",
+            S31UnevenIdenticalStillRoundTripsAsync);
+        yield return ("S3.1 Slow pace: similar non-identical disc stays conservative and round-trips",
+            S31SlowSimilarStillRoundTripsAsync);
+        yield return ("S3.1 Uneven pace: postScrollFirstCell and rigid shift still reject local accept",
+            S31UnevenPostScrollAndShiftRejectAsync);
     }
 
     private static void M3FastWinEvidenceReport(string dir)
@@ -105,6 +114,8 @@ internal static partial class Program
         var options = new ScanOptions { FastMode = true, CaptureMode = CaptureMode.Dxgi };
         var runtime = ScanController.CreateRuntime(options, profile, 16);
         runtime.Positions = new VerifiedInventoryTraversal(9);
+        runtime.FastModeActive = true;
+        runtime.VisualProfileId = Speed201EnvironmentGate.VerifiedVisualProfileId;
         return runtime;
     }
 
@@ -235,6 +246,163 @@ internal static partial class Program
     private static List<string> DetailLines(IEnumerable<string> lines, bool? accepted = null) =>
         lines.Where(l => l.Contains(" PANEL_DETAIL_CHECK: ", StringComparison.Ordinal)
             && (accepted is null || l.Contains($"accepted={accepted.Value}", StringComparison.Ordinal))).ToList();
+
+    private static ScanRuntimeState NewM3RuntimeWithPace(ScanProfile profile, ScanPace targetPace)
+    {
+        var runtime = NewM3Runtime(profile);
+        if (targetPace == ScanPace.Uneven)
+        {
+            runtime.Pacing.Observe(350, 40, false, true); // +4 -> Uneven (pressure=4)
+            AssertEqual(ScanPace.Uneven, runtime.Pacing.Pace);
+        }
+        else if (targetPace == ScanPace.Slow)
+        {
+            runtime.Pacing.Observe(700, 40, false, true);
+            runtime.Pacing.Observe(700, 40, false, true);
+            AssertEqual(ScanPace.Slow, runtime.Pacing.Pace);
+        }
+        return runtime;
+    }
+
+    private static async Task S31UnevenSimilarAcceptsLocallyAsync()
+    {
+        var cards = M3Cards.Shared;
+        var pair = cards.ChangedPair(12, 5, M3Cards.DefaultChangedRois);
+        var window = CreateTargetWindow(cards);
+        window.CurrentCard = pair.Target;
+        window.PanelCardSelector = w => w.AttemptElapsedMs < 45 ? cards.TransientFlash : pair.Target;
+
+        var runtime = NewM3RuntimeWithPace(cards.Profile, ScanPace.Uneven);
+        var dir = Directory.CreateTempSubdirectory("s31-uneven-ok-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "scan.log");
+            PanelCapture capture;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                capture = await M3OuterAsync(cards, window, runtime, log, pair.Baseline);
+            }
+            using (capture)
+            {
+                AssertEqual(TargetVerificationKind.ChangedText, capture.TargetVerificationKind);
+                AssertEqual("aligned_text_confirmed_full_roi", capture.AcceptReason);
+                AssertTrue(capture.WaitMilliseconds < 700, $"Expected local accept before DetailGraceMs, got {capture.WaitMilliseconds}");
+            }
+            var lines = ReadLogLines(logPath);
+            var checks = DetailLines(lines, accepted: true);
+            AssertEqual(1, checks.Count);
+            AssertTrue(!lines.Any(l => l.Contains("PANEL_RETURN_CONFIRMED") || l.Contains("PANEL_STALE_RETRY") || l.Contains("PANEL_FINAL_FRAME_UNCHANGED")),
+                "Expected 0 neighbor round-trips under Uneven for verified similar different disc");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static async Task S31UnevenIdenticalStillRoundTripsAsync()
+    {
+        var cards = M3Cards.Shared;
+        var baseline = cards.Baseline12;
+        var window = CreateTargetWindow(cards);
+        window.CurrentCard = baseline;
+        window.PanelCardSelector = w => w.SelectedCell != w.TargetCell ? cards.TransientFlash : baseline;
+        var runtime = NewM3RuntimeWithPace(cards.Profile, ScanPace.Uneven);
+        var dir = Directory.CreateTempSubdirectory("s31-uneven-ident-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "scan.log");
+            PanelCapture capture;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                capture = await M3OuterAsync(cards, window, runtime, log, baseline.BaseProbesFor(12, 1));
+            }
+            using (capture)
+            {
+                AssertEqual(TargetVerificationKind.IdenticalNeighborRoundTrip, capture.TargetVerificationKind);
+            }
+            var lines = ReadLogLines(logPath);
+            AssertEqual(0, DetailLines(lines, accepted: true).Count);
+            AssertEqual(1, lines.Count(l => l.Contains("PANEL_RETURN_CONFIRMED")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static async Task S31SlowSimilarStillRoundTripsAsync()
+    {
+        var cards = M3Cards.Shared;
+        var pair = cards.ChangedPair(12, 5, M3Cards.DefaultChangedRois);
+        var window = CreateTargetWindow(cards);
+        window.CurrentCard = pair.Target;
+        window.PanelCardSelector = w => w.SelectedCell != w.TargetCell ? cards.Baseline12
+            : w.AttemptElapsedMs < 45 ? cards.TransientFlash : pair.Target;
+        var runtime = NewM3RuntimeWithPace(cards.Profile, ScanPace.Slow);
+        var dir = Directory.CreateTempSubdirectory("s31-slow-sim-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "scan.log");
+            PanelCapture capture;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                capture = await M3OuterAsync(cards, window, runtime, log, pair.Baseline);
+            }
+            using (capture)
+            {
+                AssertEqual(TargetVerificationKind.IdenticalNeighborRoundTrip, capture.TargetVerificationKind);
+            }
+            var lines = ReadLogLines(logPath);
+            AssertEqual(0, DetailLines(lines, accepted: true).Count);
+            AssertEqual(1, lines.Count(l => l.Contains("PANEL_RETURN_CONFIRMED")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static async Task S31UnevenPostScrollAndShiftRejectAsync()
+    {
+        var cards = M3Cards.Shared;
+        var pair = cards.ChangedPair(12, 5, M3Cards.DefaultChangedRois);
+        // 1. postScrollFirstCell under Uneven must NOT accept locally.
+        var wPost = CreateTargetWindow(cards);
+        wPost.CurrentCard = pair.Target;
+        wPost.PanelCardSelector = w => w.SelectedCell != w.TargetCell ? cards.Baseline12
+            : w.AttemptElapsedMs < 45 ? cards.TransientFlash : pair.Target;
+        var dir = Directory.CreateTempSubdirectory("s31-uneven-ps-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "ps.log");
+            PanelCapture cap;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                cap = await M3OuterAsync(cards, wPost, NewM3RuntimeWithPace(cards.Profile, ScanPace.Uneven), log, pair.Baseline, postScrollFirstCell: true);
+            }
+            using (cap)
+            {
+                AssertEqual(TargetVerificationKind.IdenticalNeighborRoundTrip, cap.TargetVerificationKind);
+            }
+            AssertEqual(0, DetailLines(ReadLogLines(logPath), accepted: true).Count);
+
+            // 2. Rigid shift only under Uneven must NOT accept locally.
+            var shifted = cards.Shifted(1);
+            var wShift = CreateTargetWindow(cards);
+            wShift.CurrentCard = shifted;
+            wShift.PanelCardSelector = _ => shifted;
+            var shiftLog = Path.Combine(dir, "shift.log");
+            TimeoutException thrown;
+            using (var log = new ScanController.ScanLog(shiftLog))
+            {
+                try
+                {
+                    using var unexpected = await M3InnerAsync(cards, wShift, NewM3RuntimeWithPace(cards.Profile, ScanPace.Uneven), log,
+                        cards.Baseline12.BaseProbesFor(12, 1), 1200, false, wShift.TargetCell, wShift.TargetCell);
+                    throw new InvalidOperationException("Rigid shift unexpectedly accepted under Uneven.");
+                }
+                catch (Exception ex) when (ex is TimeoutException or TargetInvocationException)
+                {
+                    thrown = UnwrapTimeout(ex);
+                }
+            }
+            AssertEqual("StalePanelException", thrown.GetType().Name);
+            AssertEqual(0, DetailLines(ReadLogLines(shiftLog), accepted: true).Count);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 
     private static M3Window CreateTargetWindow(M3Cards cards, SelectionGridCell? target = null)
     {

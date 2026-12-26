@@ -211,6 +211,8 @@ public sealed class FastOcrAssistEngine
             .Take(64));
     }
 
+    internal bool DisabledByHealth => IsDisabledByHealth();
+
     private bool IsDisabledByHealth()
     {
         lock (_healthSync)

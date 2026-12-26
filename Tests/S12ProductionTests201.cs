@@ -79,6 +79,16 @@ internal static partial class Program
             S12TestBenchmarkDirectSwapContractAsync);
         yield return ("S1.2 v3: PanelContext.Remember skips dim early captures and keeps full-bright witnesses",
             S12TestPanelContextSkipsDimEarlyCaptureWitnessAsync);
+        yield return ("S3.1 dark trough: 32ms change then 63ms normal dark trough does not trigger PANEL_BLANK_RETRY",
+            S31DarkTroughNoFalseBlankRetryAsync);
+        yield return ("S3.1 dark trough: persistent blank >=120ms triggers PANEL_BLANK_RETRY and degrades pace",
+            S31DarkTroughExpiredBlankTriggersRetryAsync);
+        yield return ("S3.1 dark trough: post-fade-in blackout triggers PANEL_BLANK_RETRY and degrades pace",
+            S31PostTroughBlankTriggersRetryAsync);
+        yield return ("S3.1 environment gate: all 11 flags enforced on both CanEnableEarlyCapture and CanRequestTwoRows",
+            S31EnvironmentGateGuardsAsync);
+        yield return ("S3.1 profile health: DXGI acquire wait subtracted; real stalls still trigger ForceSafePanel",
+            S31ProfileHealthSubtractsAcquireWaitAsync);
     }
 
     private static byte[] BuildSyntheticPanelBgra(
@@ -405,14 +415,16 @@ internal static partial class Program
             S12EarlyBaseline? beforeBaseline = null,
             bool useNull = false,
             int panelGeneration = 1,
-            bool observeModeActive = false) =>
+            bool observeModeActive = false,
+            bool environmentEligible = true) =>
             PanelEarlyCapture201.CanEnableEarlyCapture(
                 directSelection, onlyDisc, postScrollFirstCell, firstQueuedItem, resampling,
                 allowEarlyCapture, dxgiActive, pace, roisCount, fullPanelProbeCount,
                 useNull ? null : (beforeBaseline ?? goodBaseline),
-                panelGeneration, observeModeActive);
+                panelGeneration, observeModeActive, environmentEligible);
 
         AssertTrue(Call(), "positive control must allow early capture");
+        AssertTrue(!Call(environmentEligible: false), "environmentEligible=false must block");
         AssertTrue(!Call(allowEarlyCapture: false), "warmup <12 (allowEarlyCapture=false) must block");
         AssertTrue(!Call(postScrollFirstCell: true), "postScrollFirstCell must block");
         AssertTrue(!Call(directSelection: true), "directSelection must block");
@@ -466,6 +478,7 @@ internal static partial class Program
         public SelectionGridCell? GridBorderOverride { get; set; }
         public ImageSignature BeforeSelectionSignature { get; set; }
         public long ActiveMilliseconds { get; private set; }
+        public void AdvanceMs(long deltaMs) => ActiveMilliseconds += Math.Max(0, deltaMs);
         public int CaptureGeneration { get; set; } = 1;
         public Rectangle ClientScreenRect => new(0, 0, 1920, 1080);
         public int Dpi => 96;
@@ -1537,6 +1550,295 @@ internal static partial class Program
             AssertTrue(snapB is null, "Dim early capture col2 must NOT be stored as a strict witness snapshot");
         }
         finally { Directory.Delete(logDir, true); }
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task S31DarkTroughNoFalseBlankRetryAsync()
+    {
+        var cards = M3Cards.Shared;
+        // Simulate prior dark-trough early capture (dim baseline) -> 32ms brightness jump (sawPanelChange=true)
+        // -> 63ms normal dark trough (all black) -> fade-in readable at 85ms & 100ms.
+        var dimBefore = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 1, bgLuma: 20, strokeLuma: 150), 12);
+        var brightenSame = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 1, bgLuma: 20, strokeLuma: 245), 12);
+        var blackCard = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 0, strokeLuma: 0), 0);
+        var targetMid = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 20, strokeLuma: 185), 12);
+        var beforeEarly = ExtractCardBaseline(cards, dimBefore, 1, wasEarly: true);
+        var beforeProbes = dimBefore.BaseProbesFor(12, 1);
+
+        SequenceM3Window? winRef = null;
+        winRef = CreateSeqWindow(cards, call =>
+        {
+            switch (call)
+            {
+                case 1:
+                    winRef!.AdvanceMs(31);
+                    return (brightenSame, 501, true, 1); // brightness change sets sawPanelChange=true at ~32ms
+                case 2:
+                    winRef!.AdvanceMs(30);
+                    return (blackCard, 502, true, 1);    // normal dark trough at ~63ms (<120ms)
+                case 3:
+                    winRef!.AdvanceMs(20);
+                    return (targetMid, 503, true, 1);    // readable fade-in at ~84ms
+                default:
+                    winRef!.AdvanceMs(15);
+                    return (targetMid, 500 + call, true, 1);
+            }
+        });
+        var runtime = NewM3Runtime(cards.Profile);
+        var dir = Directory.CreateTempSubdirectory("s31-trough-ok-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "scan.log");
+            PanelCapture capture;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                capture = await S12InvokeInnerWithSeqWindowAsync(cards, winRef, runtime, log, beforeProbes, beforeEarly, allowEarlyCapture: true);
+            }
+            using (capture)
+            {
+                AssertEqual("s12_early_12roi", capture.AcceptReason);
+                AssertTrue(!capture.SawBlank, "Normal dark trough (<120ms) must NOT set SawBlank=true");
+                AssertEqual(ScanPace.Normal, runtime.Pacing.Pace);
+            }
+            var lines = ReadLogLines(logPath);
+            AssertEqual(0, lines.Count(l => l.Contains("PANEL_BLANK_RETRY", StringComparison.Ordinal)));
+            AssertEqual(0, lines.Count(l => l.Contains("SCAN_PACING", StringComparison.Ordinal)));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static async Task S31DarkTroughExpiredBlankTriggersRetryAsync()
+    {
+        var cards = M3Cards.Shared;
+        var beforeCard = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 1, bgLuma: 20, strokeLuma: 150), 12);
+        var blackCard = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 0, strokeLuma: 0), 0);
+        var targetBright = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 20, strokeLuma: 250), 12);
+        var beforeEarly = ExtractCardBaseline(cards, beforeCard, 1, wasEarly: true);
+        var beforeProbes = beforeCard.BaseProbesFor(12, 1);
+
+        SequenceM3Window? winRef = null;
+        winRef = CreateSeqWindow(cards, call =>
+        {
+            switch (call)
+            {
+                case 1:
+                    winRef!.AdvanceMs(62);
+                    return (blackCard, 601, true, 1);    // dark trough at ~63ms
+                case 2:
+                    winRef!.AdvanceMs(62);
+                    return (blackCard, 602, true, 1);    // still black at ~126ms (>=120ms -> MUST report blank retry & degrade!)
+                default:
+                    winRef!.AdvanceMs(15);
+                    return (targetBright, 600 + call, true, 1);
+            }
+        });
+        var runtime = NewM3Runtime(cards.Profile);
+        var dir = Directory.CreateTempSubdirectory("s31-trough-exp-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "scan.log");
+            PanelCapture capture;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                capture = await S12InvokeInnerWithSeqWindowAsync(cards, winRef, runtime, log, beforeProbes, beforeEarly, allowEarlyCapture: true);
+            }
+            using (capture)
+            {
+                AssertTrue(capture.SawBlank, "Persistent blank >=120ms must set SawBlank=true");
+                AssertTrue(!capture.AcceptReason.StartsWith("s12_early_", StringComparison.Ordinal),
+                    $"Must fall back after expired blank, got {capture.AcceptReason}");
+                AssertTrue(runtime.Pacing.Pace != ScanPace.Normal, $"Expected degraded pace, got {runtime.Pacing.Pace}");
+            }
+            var lines = ReadLogLines(logPath);
+            AssertEqual(1, lines.Count(l => l.Contains("PANEL_BLANK_RETRY", StringComparison.Ordinal)));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static async Task S31PostTroughBlankTriggersRetryAsync()
+    {
+        var cards = M3Cards.Shared;
+        var beforeCard = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 1, bgLuma: 20, strokeLuma: 150), 12);
+        var blackCard = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 0, strokeLuma: 0), 0);
+        var targetMid = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 20, strokeLuma: 185), 12);
+        var targetBright = MakeS12Card(cards, BuildSyntheticPanelBgra(cards.Rois, M3Cards.PanelWidth, M3Cards.PanelHeight, seed: 6, bgLuma: 20, strokeLuma: 250), 12);
+        var beforeEarly = ExtractCardBaseline(cards, beforeCard, 1, wasEarly: true);
+        var beforeProbes = beforeCard.BaseProbesFor(12, 1);
+
+        SequenceM3Window? winRef = null;
+        winRef = CreateSeqWindow(cards, call =>
+        {
+            switch (call)
+            {
+                case 1:
+                    winRef!.AdvanceMs(45);
+                    return (blackCard, 701, true, 1);    // dark trough at ~46ms
+                case 2:
+                    winRef!.AdvanceMs(20);
+                    return (targetMid, 702, true, 1);    // fades in at ~67ms -> sets _exitedDarkTrough=true
+                case 3:
+                    winRef!.AdvanceMs(20);
+                    return (blackCard, 703, true, 1);    // unexpected post-trough blackout at ~88ms (<120ms, MUST trigger retry!)
+                default:
+                    winRef!.AdvanceMs(15);
+                    return (targetBright, 700 + call, true, 1);
+            }
+        });
+        var runtime = NewM3Runtime(cards.Profile);
+        var dir = Directory.CreateTempSubdirectory("s31-trough-post-").FullName;
+        try
+        {
+            var logPath = Path.Combine(dir, "scan.log");
+            PanelCapture capture;
+            using (var log = new ScanController.ScanLog(logPath))
+            {
+                capture = await S12InvokeInnerWithSeqWindowAsync(cards, winRef, runtime, log, beforeProbes, beforeEarly, allowEarlyCapture: true);
+            }
+            using (capture)
+            {
+                AssertTrue(capture.SawBlank, "Post-trough blackout must set SawBlank=true");
+                AssertTrue(!capture.AcceptReason.StartsWith("s12_early_", StringComparison.Ordinal),
+                    $"Must fall back on post-trough blackout, got {capture.AcceptReason}");
+                if (!capture.SlowReported)
+                {
+                    runtime.Pacing.Observe(capture.WaitMilliseconds, capture.ChangeMilliseconds, false, capture.SawBlank);
+                }
+                AssertTrue(runtime.Pacing.Pace != ScanPace.Normal, $"Expected degraded pace, got {runtime.Pacing.Pace}");
+            }
+            var lines = ReadLogLines(logPath);
+            AssertEqual(1, lines.Count(l => l.Contains("PANEL_BLANK_RETRY", StringComparison.Ordinal)));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static Task S31EnvironmentGateGuardsAsync()
+    {
+        bool Check(
+            bool fastModeActive = true,
+            bool dxgiActive = true,
+            string? frameBackend = "dxgi-raw",
+            int clientWidth = 1920,
+            int clientHeight = 1080,
+            int dpi = 96,
+            string? visualProfileId = Speed201EnvironmentGate.VerifiedVisualProfileId,
+            bool shiftedVisualEnvironment = false,
+            bool profileForceSafePanel = false,
+            bool panelProbeForceSafe = false,
+            bool fastOcrDisabledByHealth = false) =>
+            Speed201EnvironmentGate.IsEligible(
+                fastModeActive, dxgiActive, frameBackend, clientWidth, clientHeight, dpi,
+                visualProfileId, shiftedVisualEnvironment, profileForceSafePanel,
+                panelProbeForceSafe, fastOcrDisabledByHealth);
+
+        AssertTrue(Check(), "verified local 1920x1080 DPI 96 dxgi-raw fast neutral healthy must pass");
+
+        var negatives = new (string Label, bool Allowed)[]
+        {
+            ("fastModeActive=false", Check(fastModeActive: false)),
+            ("dxgiActive=false", Check(dxgiActive: false)),
+            ("frameBackend=dxgi-bitmap", Check(frameBackend: "dxgi-bitmap")),
+            ("clientWidth=1600", Check(clientWidth: 1600)),
+            ("clientHeight=900", Check(clientHeight: 900)),
+            ("dpi=120", Check(dpi: 120)),
+            ("visualProfileId=cloud", Check(visualProfileId: "cloud-1920x1080-current")),
+            ("shiftedVisualEnvironment=true", Check(shiftedVisualEnvironment: true)),
+            ("profileForceSafePanel=true", Check(profileForceSafePanel: true)),
+            ("panelProbeForceSafe=true", Check(panelProbeForceSafe: true)),
+            ("fastOcrDisabledByHealth=true", Check(fastOcrDisabledByHealth: true))
+        };
+
+        var goodFeatures = new S12RoiStrokeFeatures[12];
+        var goodBaseline = new S12EarlyBaseline(goodFeatures, 1, false);
+        var rois = M3Cards.Shared.Rois;
+        var anchorRow3 = new SelectionAnchorObservation(SelectionAnchorVerdict.Unique, 3, 9, 100, 92, [], 0);
+        var thumbFound = new ScanController.ScrollbarThumbProbe(true, 100, 200, 100, 150, IsNewFrame: true, FrameSequence: 1000);
+
+        foreach (var (label, allowed) in negatives)
+        {
+            AssertTrue(!allowed, $"Speed201EnvironmentGate must reject {label}");
+            AssertTrue(!PanelEarlyCapture201.CanEnableEarlyCapture(
+                false, false, false, false, false, true, true, ScanPace.Normal,
+                12, 12, goodBaseline, 1, false, environmentEligible: allowed),
+                $"CanEnableEarlyCapture must block {label}");
+            AssertTrue(!FixedTwoRowScrollPolicy.CanRequestTwoRows(
+                true, true, false, true, ScanPace.Normal, 6, 10, anchorRow3, thumbFound, 6.0, 224,
+                environmentEligible: allowed),
+                $"CanRequestTwoRows must block {label}");
+        }
+
+        // Also assert positive runtime helper wiring via ScanRuntimeState.IsSpeed201EnvironmentEligible.
+        var cards = M3Cards.Shared;
+        var window = CreateSeqWindow(cards, _ => (cards.Baseline12, 1, true, 1));
+        var runtime = NewM3Runtime(cards.Profile);
+        AssertTrue(runtime.IsSpeed201EnvironmentEligible(window), "verified ScanRuntimeState must be eligible");
+        runtime.FastModeActive = false;
+        AssertTrue(!runtime.IsSpeed201EnvironmentEligible(window), "FastModeActive=false must block");
+        runtime.FastModeActive = true;
+        runtime.ShiftedVisualEnvironment = true;
+        AssertTrue(!runtime.IsSpeed201EnvironmentEligible(window), "ShiftedVisualEnvironment=true must block");
+        runtime.ShiftedVisualEnvironment = false;
+        runtime.VisualProfileId = "cloud-1920x1080-current";
+        AssertTrue(!runtime.IsSpeed201EnvironmentEligible(window), "non-local visualProfileId must block");
+        return Task.CompletedTask;
+    }
+
+    private static Task S31ProfileHealthSubtractsAcquireWaitAsync()
+    {
+        var cards = M3Cards.Shared;
+        var method = typeof(ScanController).GetMethod("ObserveAcceptedPanel", BindingFlags.Static | BindingFlags.NonPublic)!;
+        PanelCapture MakeTimedCap(double captureMs, double acquireMs, double waitMs = 150.0)
+        {
+            return new PanelCapture(
+                new Bitmap(1, 1), 12, waitMs, false, [], 6,
+                30, 30, 60, 80, 80, "text-core", "test",
+                captureMs, 3, 1, 140, 0.5, 1, 120, 2, 1, "test",
+                "s12_early_12roi", PanelAcceptMode.Safe, PostScrollPanelAcceptMode.Safe, PanelFloorMode.Static,
+                120, 120, 120, "test", 0, 0, 2, 2, 2, TargetVerificationKind.ChangedText, "ready")
+            {
+                Generation = 1,
+                AcquireMs = acquireMs
+            };
+        }
+
+        var dir = Directory.CreateTempSubdirectory("s31-health-").FullName;
+        try
+        {
+            // Case 1: 60fps DXGI raw (captureMs=135, acquireMs=120 -> effective 15ms <= 90ms) -> PROFILE_HEALTH_OK, ForceSafePanel=false
+            var okRuntime = NewM3Runtime(cards.Profile);
+            var okLogPath = Path.Combine(dir, "ok.log");
+            using (var log = new ScanController.ScanLog(okLogPath))
+            {
+                for (var i = 0; i < 12; i++)
+                {
+                    using var cap = MakeTimedCap(captureMs: 135.0, acquireMs: 120.0);
+                    method.Invoke(null, [okRuntime, cap, log, false]);
+                }
+            }
+            AssertTrue(!okRuntime.ProfileHealth.ForceSafePanel, "DXGI VSync acquire wait must NOT trigger ForceSafePanel");
+            var okLines = ReadLogLines(okLogPath);
+            AssertEqual(0, okLines.Count(l => l.Contains("PROFILE_HEALTH_DEGRADED", StringComparison.Ordinal)));
+            AssertEqual(1, okLines.Count(l => l.Contains("PROFILE_HEALTH_OK source=panel_capture", StringComparison.Ordinal)));
+            AssertTrue(okLines.Any(l => l.Contains("captureAvgMs=15.0", StringComparison.Ordinal)), string.Join("\n", okLines));
+
+            // Case 2: Real stall / GDI (captureMs=135, acquireMs=0 -> effective 135ms > 90ms) -> PROFILE_HEALTH_DEGRADED, ForceSafePanel=true, blocks early & 2-row
+            var badRuntime = NewM3Runtime(cards.Profile);
+            var badLogPath = Path.Combine(dir, "bad.log");
+            using (var log = new ScanController.ScanLog(badLogPath))
+            {
+                for (var i = 0; i < 12; i++)
+                {
+                    using var cap = MakeTimedCap(captureMs: 135.0, acquireMs: 0.0);
+                    method.Invoke(null, [badRuntime, cap, log, false]);
+                }
+            }
+            AssertTrue(badRuntime.ProfileHealth.ForceSafePanel, "Real >90ms capture stall must trigger ForceSafePanel");
+            var window = CreateSeqWindow(cards, _ => (cards.Baseline12, 1, true, 1));
+            AssertTrue(!badRuntime.IsSpeed201EnvironmentEligible(window), "ForceSafePanel must disable Speed201EnvironmentGate");
+            var badLines = ReadLogLines(badLogPath);
+            AssertEqual(1, badLines.Count(l => l.Contains("PROFILE_HEALTH_DEGRADED source=panel_capture", StringComparison.Ordinal)));
+        }
+        finally { Directory.Delete(dir, true); }
 
         return Task.CompletedTask;
     }

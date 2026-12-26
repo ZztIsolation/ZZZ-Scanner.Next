@@ -161,6 +161,7 @@ public sealed partial class ScanController
         }
         var duplicateGuard = new DuplicateGuard(Math.Max(1, profile.DuplicateRowThreshold));
         var runtimeState = CreateRuntime(options, profile, queueCapacity);
+        runtimeState.FastModeActive = fastModeActive;
 #if SCANNER_201_OBSERVE
         runtimeState.Observe201 = PanelObservation201Sink.TryCreateFromEnvironment(
             requestedMinFloorMs201,
@@ -330,6 +331,7 @@ public sealed partial class ScanController
                 };
 
                 var shiftedVisualEnvironment = preflight.Anchor.TransformClass != VisualTransformClass.Neutral;
+                runtimeState.ShiftedVisualEnvironment = shiftedVisualEnvironment;
                 if (shiftedVisualEnvironment && options.FastOcrAssist)
                 {
                     options.FastOcrAssist = false;
@@ -354,6 +356,7 @@ public sealed partial class ScanController
                         options.ProfileRouting,
                         requiredFastOcrLabels,
                         scanLog.Write);
+                    runtimeState.FastOcrAssist = fastOcrAssist;
                     fastOcrAssistRecorder = fastOcrAssist?.CreateRecorder(outputDir);
                     if (fastOcrAssist is not null)
                     {
@@ -1693,7 +1696,8 @@ public sealed partial class ScanController
                 options.ScrollTickDelayOverrideMs,
                 token,
                 runtimeState.Anchor, observeEnd: unknown, extraSettleMs: runtimeState.Pacing.ChangeGraceMs,
-                continuity: runtimeState.Continuity, pace: runtimeState.Pacing.Pace
+                continuity: runtimeState.Continuity, pace: runtimeState.Pacing.Pace,
+                speed201EnvironmentEligible: runtimeState.IsSpeed201EnvironmentEligible(window)
 #if SCANNER_201_OBSERVE
                 , navObserve201: navObserver201, navIteration: iteration
 #endif
@@ -2388,7 +2392,7 @@ public sealed partial class ScanController
                 allowTwoRows: false,
                 scanLog,
                 scrollTickDelayOverrideMs,
-                token, anchor);
+                token, anchor, speed201EnvironmentEligible: false);
             if (!result.Success)
             {
                 throw NavigationFailure($"安全带逐行滚动失败：{result.Message}", result.DiagnosticDetails);
@@ -3948,6 +3952,22 @@ public sealed partial class ScanController
         int EffectiveScrollTickDelayMs)
     {
         public string VisualProfileId { get; set; } = "";
+        public bool FastModeActive { get; set; }
+        public bool ShiftedVisualEnvironment { get; set; }
+        public FastOcrAssistEngine? FastOcrAssist { get; set; }
+        internal bool IsSpeed201EnvironmentEligible(IPanelWindow window) =>
+            Speed201EnvironmentGate.IsEligible(
+                FastModeActive,
+                string.Equals(window.ActiveCaptureMode, "dxgi", StringComparison.OrdinalIgnoreCase),
+                window.ActiveFrameBackend,
+                window.ClientScreenRect.Width,
+                window.ClientScreenRect.Height,
+                window.Dpi,
+                VisualProfileId,
+                ShiftedVisualEnvironment,
+                ProfileHealth.ForceSafePanel,
+                PanelProbeHealth.ForceSafe,
+                FastOcrAssist?.DisabledByHealth == true);
         public SelectionAnchorSettings Anchor { get; set; } = new(SelectionAnchorMode.Off, "default", new(), false);
         public VerifiedInventoryTraversal? Positions { get; set; }
         public ViewportContinuity? Continuity { get; set; }

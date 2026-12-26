@@ -183,7 +183,8 @@ public sealed partial class ScanController
         int scrollTickDelayOverrideMs,
         CancellationToken token,
         SelectionAnchorSettings? anchor = null, bool observeEnd = false, int extraSettleMs = 0,
-        ViewportContinuity? continuity = null, ScanPace pace = ScanPace.Normal
+        ViewportContinuity? continuity = null, ScanPace pace = ScanPace.Normal,
+        bool speed201EnvironmentEligible = true
 #if SCANNER_201_OBSERVE
         , NavigationObservation201Sink? navObserve201 = null, int? navIteration = null
 #endif
@@ -318,7 +319,8 @@ public sealed partial class ScanController
             baselineAnchor,
             beforeScrollbar,
             scrollbarPixelsPerRow,
-            scrollBottomY);
+            scrollBottomY,
+            environmentEligible: speed201EnvironmentEligible);
         if (requestTwoRows)
         {
             targetTop = Math.Min(maxVisibleTop, visibleTopLogicalRow + 2);

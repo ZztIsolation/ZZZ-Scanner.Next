@@ -22,7 +22,8 @@ public sealed partial class ScanController
             panelCapture.CaptureMilliseconds,
             panelCapture.FrameLoopMilliseconds,
             postScrollFirstCell);
-        runtimeState.ProfileHealth.ObservePanel(panelCapture.WaitMilliseconds, panelCapture.CaptureMilliseconds, scanLog.Write);
+        var effectiveCaptureMs = Math.Max(0.0, panelCapture.CaptureMilliseconds - panelCapture.AcquireMs);
+        runtimeState.ProfileHealth.ObservePanel(panelCapture.WaitMilliseconds, effectiveCaptureMs, scanLog.Write);
         runtimeState.PanelStability.Observe(
             panelCapture.StableMilliseconds,
             panelCapture.PanelTextStableMilliseconds,
@@ -548,7 +549,8 @@ public sealed partial class ScanController
             fullPanelProbeCount: fullPanelProbeRects.Length,
             beforeBaseline: previousEarlyBaseline,
             panelGeneration: panelGeneration,
-            observeModeActive: observeModeActive);
+            observeModeActive: observeModeActive,
+            environmentEligible: runtimeState.IsSpeed201EnvironmentEligible(window));
         var s12State = s12Eligible && previousEarlyBaseline is { } s12Before
             ? new S12EarlyCaptureState(s12Before.Features, panelGeneration, rois, allowDirectSwap: s12Before.WasEarlyCaptured)
             : null;
@@ -728,9 +730,13 @@ public sealed partial class ScanController
             VisibleRoiEvaluation? cachedRoiVisibility = null;
             if (!CellObservation.HasPanelSignal(image))
             {
+                var s12NormalDarkTrough = false;
                 if (s12State is { IsActive: true } && image is BgraCapturedFrame blankBgra)
                 {
-                    s12State.ObserveFrame(blankBgra, clickElapsedMs, panelGeneration, hasPanelSignal: false, visibleRois: 0, validBoundary: false);
+                    var blankTrigger = s12State.ObserveFrame(
+                        blankBgra, clickElapsedMs, panelGeneration, hasPanelSignal: false, visibleRois: 0, validBoundary: false);
+                    s12NormalDarkTrough = blankTrigger.InDarkTrough
+                        && clickElapsedMs < PanelEarlyCapture201.DarkTroughMaxBlankElapsedMs;
                 }
 #if SCANNER_201_OBSERVE
                 runtimeState.Observe201?.SafeRecordFrame(
@@ -745,11 +751,14 @@ public sealed partial class ScanController
 #endif
                 similarCandidate = null;
                 weakChangeCandidate = null;
-                ObserveDelay(elapsedMilliseconds, true);
+                if (!s12NormalDarkTrough)
+                {
+                    ObserveDelay(elapsedMilliseconds, true);
+                }
                 // Transition frames are never eligible. Don't charge a prolonged
                 // blackout against the time spent actually observing unchanged text.
                 if (!sawPanelChange) cachedUnchangedMilliseconds += frameLoop.Elapsed.TotalMilliseconds + interval;
-                if (!blankReported && ScanPacingPolicy.IsDelayedBlank(elapsedMilliseconds, sawPanelChange))
+                if (!blankReported && !s12NormalDarkTrough && ScanPacingPolicy.IsDelayedBlank(elapsedMilliseconds, sawPanelChange))
                 {
                     blankReported = true;
                     s12State?.Disable("delayed_blank");
@@ -1267,7 +1276,7 @@ public sealed partial class ScanController
                         && cell is { } address && canCompare && previousPanelSignatures is { Length: 12 } baseline
                         && baseline[visibleCount - 1].Text is not null && (visibleCount == 12 || baseline[10].Text is null)
                         && selectionEvidenceGate.Stable && !postScrollFirstCell && !blankReported && !adaptiveEarlyEvidence && !slowReported
-                        && finalDistanceFromBaseline > 0 && pacing.Pace == ScanPace.Normal)
+                        && finalDistanceFromBaseline > 0 && pacing.Pace != ScanPace.Slow)
                     {
                         // Check text and selection on two distinct ready frames.
                         // A zero-distance pair always retains the neighbour round trip.

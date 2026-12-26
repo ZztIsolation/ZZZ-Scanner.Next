@@ -70,8 +70,11 @@ internal static partial class Program
         AssertTrue(Call(), "positive boundary control must allow two-row request");
         AssertTrue(Call(top: 12, maxTop: 20, ppr: 8.5, bottomY: 234), "mid-list safe case must allow two-row request");
 
-        // Guard 1: allowTwoRows, anchorActive, probeEnd, dxgiActive, pace
+        // Guard 1: allowTwoRows, environmentEligible, anchorActive, probeEnd, dxgiActive, pace
         AssertTrue(!Call(allowTwoRows: false), "allowTwoRows=false must block");
+        AssertTrue(!FixedTwoRowScrollPolicy.CanRequestTwoRows(
+            true, true, false, true, ScanPace.Normal, 6, 10, anchorRow3, thumbFound, 6.0, 224, environmentEligible: false),
+            "environmentEligible=false must block");
         AssertTrue(!Call(anchorActive: false), "anchorActive=false must block");
         AssertTrue(!Call(probeEnd: true), "probeEnd=true must block");
         AssertTrue(!Call(dxgiActive: false), "dxgiActive=false must block");

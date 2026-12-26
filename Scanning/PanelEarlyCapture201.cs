@@ -59,9 +59,42 @@ internal sealed record S12EarlyCaptureProof(
         $"mode={Mode}, logicalRow={LogicalRow}, column={Column}, fields={Fields}, darkTroughFrame={DarkTroughFrame}, firstFrame={FirstFrame}, secondFrame={SecondFrame}, thirdFrame={ThirdFrame}, minIoU={MinPairIoU.ToString("F4", CultureInfo.InvariantCulture)}, changedRois={ChangedRois}, minContrast={MinActiveContrast}, roi10Contrast={Roi10Contrast}, roi11Contrast={Roi11Contrast}, clickElapsedMs={ClickElapsedMs.ToString("F1", CultureInfo.InvariantCulture)}, generation={Generation}";
 }
 
+internal static class Speed201EnvironmentGate
+{
+    internal const int VerifiedWidth = 1920;
+    internal const int VerifiedHeight = 1080;
+    internal const int VerifiedDpi = 96;
+    internal const string VerifiedVisualProfileId = "local-1920x1080-current";
+
+    internal static bool IsEligible(
+        bool fastModeActive,
+        bool dxgiActive,
+        string? frameBackend,
+        int clientWidth,
+        int clientHeight,
+        int dpi,
+        string? visualProfileId,
+        bool shiftedVisualEnvironment,
+        bool profileForceSafePanel,
+        bool panelProbeForceSafe,
+        bool fastOcrDisabledByHealth) =>
+        fastModeActive
+        && dxgiActive
+        && string.Equals(frameBackend, "dxgi-raw", StringComparison.OrdinalIgnoreCase)
+        && clientWidth == VerifiedWidth
+        && clientHeight == VerifiedHeight
+        && dpi == VerifiedDpi
+        && string.Equals(visualProfileId, VerifiedVisualProfileId, StringComparison.OrdinalIgnoreCase)
+        && !shiftedVisualEnvironment
+        && !profileForceSafePanel
+        && !panelProbeForceSafe
+        && !fastOcrDisabledByHealth;
+}
+
 internal static class PanelEarlyCapture201
 {
     internal const double MaxWindowMs = 240.0;
+    internal const double DarkTroughMaxBlankElapsedMs = 120.0;
     internal const int DarkTroughMaxContrast = 25;
     internal const int MinReadableContrast = 140;
     internal const double MinConsecutiveIoU = 0.92;
@@ -95,9 +128,11 @@ internal static class PanelEarlyCapture201
         int fullPanelProbeCount,
         S12EarlyBaseline? beforeBaseline,
         int panelGeneration,
-        bool observeModeActive)
+        bool observeModeActive,
+        bool environmentEligible = true)
     {
         if (observeModeActive) return false;
+        if (!environmentEligible) return false;
         if (directSelection || onlyDisc || postScrollFirstCell || firstQueuedItem || resampling) return false;
         if (!allowEarlyCapture) return false;
         if (!dxgiActive) return false;
@@ -300,6 +335,7 @@ internal sealed class S12EarlyCaptureState
 
     private bool _permanentlyDisabled;
     private bool _sawDarkTrough;
+    private bool _exitedDarkTrough;
     private long _darkTroughSequence;
     private long _lastFreshSeq;
     private long _highestSeq;
@@ -431,6 +467,12 @@ internal sealed class S12EarlyCaptureState
 
         if (all12Dark)
         {
+            if (_exitedDarkTrough || clickElapsedMs >= PanelEarlyCapture201.DarkTroughMaxBlankElapsedMs)
+            {
+                Disable("post_trough_or_expired_dark_blank");
+                return S12EarlyTrigger.None("post_trough_or_expired_dark_blank", inDarkTrough: false);
+            }
+
             _sawDarkTrough = true;
             _darkTroughSequence = seq;
             ResetReadable();
@@ -445,6 +487,11 @@ internal sealed class S12EarlyCaptureState
             ResetDirect();
             _lastReason = "no_panel_signal";
             return S12EarlyTrigger.None(_lastReason);
+        }
+
+        if (_sawDarkTrough)
+        {
+            _exitedDarkTrough = true;
         }
 
         if (!_sawDarkTrough)
