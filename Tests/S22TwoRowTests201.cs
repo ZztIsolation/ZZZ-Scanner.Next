@@ -26,6 +26,8 @@ internal static partial class Program
             S22TestBenchmarkContractNegativeAsync);
         yield return ("S2.2 counterexamples: OvershootRecovery rejects 3-row, mismatch, ratio 1.0, baseline row 2 and conflict",
             S22TestOvershootCounterexamplesAsync);
+        yield return ("S2.2 pitch: fractional inlier-mean ScrollRecovery accepts S42 sequence and verified two-row samples",
+            S22TestFractionalPitchAndTwoRowOvershootAsync);
     }
 
     private static Task S22TestPolicyGuardsAsync()
@@ -615,6 +617,81 @@ internal static partial class Program
             "prior conflict must permanently reject");
         AssertTrue(!RunTwo(base3, cur1, validAfter, delta: 12, pitch: 6.0, conflictFirst: false, conflictSecond: true),
             "second-frame conflict must reject");
+
+        return Task.CompletedTask;
+    }
+
+    private static Task S22TestFractionalPitchAndTwoRowOvershootAsync()
+    {
+        var base3 = new SelectionAnchorObservation(SelectionAnchorVerdict.Unique, 3, 9, 100, 92, [], 0);
+        var cur1 = new SelectionAnchorObservation(SelectionAnchorVerdict.Unique, 1, 9, 100, 92, [], 0);
+        var twoStrong = new RowAdvanceEvidence(RowAdvanceDecision.TwoRows, 2, 0, 80, 80, true, 90, 80, 0, 50, "anchor_2_rows_confirmed");
+        RowVisualSignature[] before = [S22MakeRowSignature(10), S22MakeRowSignature(11), S22MakeRowSignature(12), S22MakeRowSignature(13)];
+        RowVisualSignature[] after = [S22MakeRowSignature(12), S22MakeRowSignature(13), S22MakeRowSignature(14), S22MakeRowSignature(15)];
+
+        bool RunTwo(int delta, double pitch)
+        {
+            var o = new OvershootRecovery();
+            var r1 = o.Observe(base3, cur1, twoStrong, before, after, stable: true, thumbFresh: true, delta: delta, pixelsPerRow: pitch, conflict: false);
+            var r2 = o.Observe(base3, cur1, twoStrong, before, after, stable: true, thumbFresh: true, delta: delta, pixelsPerRow: pitch, conflict: false);
+            return !r1 && r2;
+        }
+
+        // Exact S42-live-full pure 1-row sequence -> last 9 are [5,6,6,6,5,5,6,5,5], mean = 49/9 ≈ 5.444444.
+        var s42 = new ScrollRecovery();
+        s42.SettleBudget(1);
+        foreach (var delta in new[] { 4, 6, 5, 6, 6, 6, 5, 5, 6, 5, 5 })
+            s42.RecordPitch(1, delta);
+        var s42Pitch = s42.ObservedPitch(1);
+        AssertTrue(s42Pitch > 5.4 && s42Pitch < 5.5, $"expected S42 pitch in (5.4, 5.5), got {s42Pitch}");
+        AssertEqual(Math.Round(49d / 9d, 6), Math.Round(s42Pitch, 6));
+        AssertTrue(RunTwo(12, s42Pitch), "delta=12 must be accepted at S42 fractional pitch");
+        AssertTrue(RunTwo(11, s42Pitch), "delta=11 must be accepted at S42 fractional pitch");
+        AssertTrue(!RunTwo(6, s42Pitch), "delta=6 (1-row) must be rejected");
+        AssertTrue(!RunTwo(17, s42Pitch), "delta=17 (3-row) must be rejected");
+
+        // Mixed verified 1-row + 2-row sequence -> mean = 50.5/9 ≈ 5.611111.
+        var mixed = new ScrollRecovery();
+        mixed.SettleBudget(1);
+        mixed.RecordPitch(1, 11, 2);
+        mixed.RecordPitch(1, 12, 2);
+        mixed.RecordPitch(1, 5, 1);
+        mixed.RecordPitch(1, 11, 2);
+        mixed.RecordPitch(1, 12, 2);
+        mixed.RecordPitch(1, 6, 1);
+        mixed.RecordPitch(1, 11, 2);
+        mixed.RecordPitch(1, 12, 2);
+        mixed.RecordPitch(1, 5, 1);
+        var mixedPitch = mixed.ObservedPitch(1);
+        AssertEqual(Math.Round(50.5d / 9d, 6), Math.Round(mixedPitch, 6));
+        AssertTrue(RunTwo(11, mixedPitch), "delta=11 must be accepted at mixed pitch");
+        AssertTrue(RunTwo(12, mixedPitch), "delta=12 must be accepted at mixed pitch");
+        AssertTrue(!RunTwo(6, mixedPitch), "delta=6 (1-row) must be rejected at mixed pitch");
+        AssertTrue(!RunTwo(17, mixedPitch), "delta=17 (3-row) must be rejected at mixed pitch");
+
+        // Counterexamples: invalid args, wrong generation, incoherent samples, 2-row outlier.
+        var guard = new ScrollRecovery();
+        guard.SettleBudget(1);
+        guard.RecordPitch(1, 11, 2);
+        guard.RecordPitch(1, 12, 2);
+        guard.RecordPitch(1, 5, 1);
+        guard.RecordPitch(1, 11, 2);
+        guard.RecordPitch(1, 12, 2);
+        AssertEqual(5.6d, Math.Round(guard.ObservedPitch(1), 6));
+        guard.RecordPitch(1, 12, 0);
+        guard.RecordPitch(1, 12, -2);
+        guard.RecordPitch(1, 0, 1);
+        guard.RecordPitch(1, -6, 2);
+        guard.RecordPitch(2, 18, 1);
+        AssertEqual(5.6d, Math.Round(guard.ObservedPitch(1), 6));
+        guard.RecordPitch(1, 40, 2); // outlier 20.0 px/row must be ignored as non-inlier
+        AssertEqual(5.6d, Math.Round(guard.ObservedPitch(1), 6));
+
+        var noisy = new ScrollRecovery();
+        noisy.SettleBudget(1);
+        foreach (var delta in new[] { 5, 5, 5, 20, 20 })
+            noisy.RecordPitch(1, delta);
+        AssertEqual(0d, noisy.ObservedPitch(1));
 
         return Task.CompletedTask;
     }

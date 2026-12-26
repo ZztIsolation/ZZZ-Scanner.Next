@@ -961,9 +961,11 @@ public sealed partial class ScanController
         if (anchorActive && !releaseFallback)
         {
             window.ScrollRecovery.Record(captureGeneration, result.SettleElapsedMilliseconds);
-            if (observeEnd && rowsAdvanced == 1 && recoveryGeneration == window.CaptureGeneration
-                && observedThumbDelta is > 0 && releasedAnchorRows == 1)
-                window.ScrollRecovery.RecordPitch(captureGeneration, observedThumbDelta.Value);
+            if (observeEnd && recoveryGeneration == window.CaptureGeneration
+                && observedThumbDelta is > 0
+                && ((rowsAdvanced == 1 && releasedAnchorRows == 1)
+                    || (rowsAdvanced == 2 && twoRowsConfirmed && releasedAnchorRows == 2)))
+                window.ScrollRecovery.RecordPitch(captureGeneration, observedThumbDelta.Value, rowsAdvanced);
         }
         if (anchorTracking && anchor.Verify)
             scanLog.WriteEvent("WHEEL_ANCHOR_DECISION", $"fromTop={visibleTopLogicalRow}, mode={anchor.Mode}, rowsAdvanced={rowsAdvanced}, source={(anchorActive && !releaseFallback ? "anchor" : "fallback")}, reason={evidence.Reason}");

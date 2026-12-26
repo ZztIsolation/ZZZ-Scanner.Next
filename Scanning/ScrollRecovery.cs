@@ -99,20 +99,31 @@ internal sealed class ScrollRecovery
 {
     private readonly Queue<int> _durations = new();
     private int _generation = -1;
-    private readonly Queue<int> _pitch = new();
+    private readonly Queue<double> _pitch = new();
 
-    public void RecordPitch(int generation, int delta)
+    public void RecordPitch(int generation, int delta, int rows = 1)
     {
-        if (generation != _generation || delta <= 0) return;
+        if (generation != _generation || delta <= 0 || rows <= 0) return;
         if (_pitch.Count == 9) _pitch.Dequeue();
-        _pitch.Enqueue(delta);
+        _pitch.Enqueue(delta / (double)rows);
     }
 
     public double ObservedPitch(int generation)
     {
         if (_generation != generation || _pitch.Count < 5) return 0;
-        var median = _pitch.Order().ElementAt(_pitch.Count / 2);
-        return _pitch.Count(value => Math.Abs(value - median) <= 1) * 3 >= _pitch.Count * 2 ? median : 0;
+        var ordered = _pitch.Order().ToArray();
+        var median = ordered[ordered.Length / 2];
+        double sum = 0;
+        var inliers = 0;
+        foreach (var value in ordered)
+        {
+            if (Math.Abs(value - median) <= 1.0)
+            {
+                sum += value;
+                inliers++;
+            }
+        }
+        return inliers * 3 >= ordered.Length * 2 ? sum / inliers : 0;
     }
 
     public int SettleBudget(int generation)
