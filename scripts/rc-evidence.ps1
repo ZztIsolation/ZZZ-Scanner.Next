@@ -1,17 +1,17 @@
-# Shared offline checks. No game window, scan command or edits to the source scans.
+﻿# Shared offline checks. No game window, scan command or edits to the source scans.
 function Get-RcEvidenceVersion([string[]]$Lines) {
     $events = @($Lines -cmatch ' SCAN_PROCESS:')
     $tokens = [regex]::Matches(($events -join ' '), '\bcandidate=([^\s,]*)')
     if ($events.Count -ne 1 -or $tokens.Count -ne 1) { throw '候选版本缺失或重复。' }
     $stamp = $tokens[0].Groups[1].Value
     $rules = Get-Content (Join-Path $PSScriptRoot 'rc-evidence-versions.json') -Raw | ConvertFrom-Json
-    $names = @('legacy','coverage','positions','details','inventory','returns','levelPosition','viewport')
+    $names = @('legacy','coverage','positions','details','inventory','returns','levelPosition','viewport','verifiedTwoRow','earlyPanel')
     $level = -1
     for ($i = 0; $i -lt $names.Count; $i++) {
         if ($stamp -cmatch ('\A(?:' + $rules.($names[$i]) + ')\z')) { $level = $i; break }
     }
     if ($level -lt 0) { throw '无法识别候选版本。' }
-    [pscustomobject]@{ Stamp=$stamp; Coverage=$level -ge 4; Returns=$level -ge 5; LevelPosition=$level -ge 6; Viewport=$level -ge 7 }
+    [pscustomobject]@{ Stamp=$stamp; Coverage=$level -ge 4; Returns=$level -ge 5; LevelPosition=$level -ge 6; Viewport=$level -ge 7; VerifiedTwoRow=$level -ge 8; EarlyPanel=$level -ge 9 }
 }
 
 # Historical exit.json pins only the DLL hash. Bind the event to the actual

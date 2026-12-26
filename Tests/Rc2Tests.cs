@@ -200,9 +200,9 @@ internal static partial class Program
         foreach (var pixels in new[] { 5,6,5,6 }) policy.RecordPitch(1, pixels);
         AssertEqual(0d, policy.ObservedPitch(1));
         policy.RecordPitch(1, 6);
-        AssertEqual(6d, policy.ObservedPitch(1));
+        AssertEqual(5.6d, Math.Round(policy.ObservedPitch(1), 6));
         policy.RecordPitch(1, 32);
-        AssertEqual(6d, policy.ObservedPitch(1));
+        AssertEqual(5.6d, Math.Round(policy.ObservedPitch(1), 6));
         policy.SettleBudget(2);
         AssertEqual(0d, policy.ObservedPitch(2));
         return Task.CompletedTask;

@@ -26,6 +26,7 @@
   </Target>
 
   <ItemGroup>
+    <Compile Remove="Experiments\**\*.cs" />
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>ZZZ-Scanner.Next.RegressionTests</_Parameter1>
     </AssemblyAttribute>

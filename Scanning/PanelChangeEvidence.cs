@@ -67,7 +67,7 @@ internal static class PanelChangeEvidence
     internal static bool MayAccept(int fields, int distance, int changedFields, bool verifiedSelection,
         bool sameGeneration, ScanPace pace) =>
         fields is 10 or 12 && distance > 0 && changedFields > 0 && verifiedSelection &&
-        sameGeneration && pace == ScanPace.Normal;
+        sameGeneration && pace != ScanPace.Slow;
 
     internal static bool Changed(ReadOnlySpan<byte> baseline, ReadOnlySpan<byte> first, ReadOnlySpan<byte> second)
     {

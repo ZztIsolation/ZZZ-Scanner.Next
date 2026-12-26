@@ -40,7 +40,7 @@ try {
         Invoke-RcDiagnostic ocr 79 '^(OCR-|O08-).* match=(True|False)$' 'match=False$' dotnet @($tests,'--probe-rc-ocr')
         Invoke-RcDiagnostic end 19 '^END-0[35] .* match=(True|False)$' 'match=False$' dotnet @($tests,'--probe-rc-end')
         Invoke-RcDiagnostic schedule 26 '^END-0[12] .* match=(True|False)$' 'match=False$' pwsh @('-NoProfile','-File','Tests/Probe-RcEnd.ps1')
-        Invoke-RcDiagnostic import 77 '^\{"id":.*"matches":(true|false)\}$' '"matches":false\}$' node @('Tests/probe-rc-import.mjs',$Calculator,$env:RC32E_HANDOFF)
+        Invoke-RcDiagnostic import 80 '^\{"id":.*"matches":(true|false)\}$' '"matches":false\}$' node @('Tests/probe-rc-import.mjs',$Calculator,$env:RC32E_HANDOFF)
     )
     $report | Format-Table
     $report | ConvertTo-Json | Set-Content "$dir/report.json"

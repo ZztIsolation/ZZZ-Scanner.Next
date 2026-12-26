@@ -2,6 +2,10 @@
 
 ZZZ Scanner Next 是旧版命令行扫描器的独立重写版，目标是做成可视化、快速、非侵入式的驱动盘导出工具。
 
+## 开发计划
+
+- [2.0.1 扫描提速计划](design/2.0.1/README.md) · [定点修复与交付计划](design/2.0.1/plan.md#s3) · [复测与验收](design/2.0.1/verification.md#matrix) · [待解决问题](design/2.0.1/issues.md#open) · [2.0.2 延后规划](design/2.0.1/plan.md#backlog-202)
+
 ## 当前能力
 
 - WinForms GUI：检测窗口、预览详情区、开始/停止扫描、查看实时结果和日志。

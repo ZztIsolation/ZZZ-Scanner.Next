@@ -57,7 +57,7 @@ public sealed partial class ScanController
             await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
         }
 
-        ImageSignature[]? previousPanelSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
+        var (previousPanelSignatures, previousEarlyBaseline) = CaptureCurrentPanelBaseline(window, panelRect, panelChangeProbeRect, rois);
         var panelContext = new PanelContext(window, profile, panelRect, rois, statOffset, panelChangeProbeRect, runtimeState, scanLog);
         var postScrollFirstCellPending = postScrollFirstCell;
         var resamplingColumn = 0;
@@ -114,7 +114,7 @@ public sealed partial class ScanController
             else
             {
                 // A second cursor move could steal the pointer from the user.
-                previousPanelSignatures = CaptureCurrentPanelSignatures(window, panelRect, panelChangeProbeRect, rois);
+                (previousPanelSignatures, previousEarlyBaseline) = CaptureCurrentPanelBaseline(window, panelRect, panelChangeProbeRect, rois);
                 scanLog.WriteEvent("CELL_PROBE_RESTART", $"logicalRow={logicalRow}, column={col}");
             }
             var moveMs = Stopwatch.GetElapsedTime(moveStart).TotalMilliseconds;
@@ -353,6 +353,7 @@ public sealed partial class ScanController
                     }
 
                     previousPanelSignatures = bootstrap.CurrentPanelSignatures;
+                    previousEarlyBaseline = null;
                     postScrollFirstCellPending = false;
                     if (commitCount > 1)
                     {
@@ -378,6 +379,28 @@ public sealed partial class ScanController
             var beforeSelectionSignature = selectionBaseline ?? CaptureSelectionSignature(window, selectionProbeRect);
             selectionProbeWatch.Stop();
             var clickStart = Stopwatch.GetTimestamp();
+#if SCANNER_201_OBSERVE
+            CapturedFrame? pixelTraceBeforeFrame = null;
+            var pixelTraceObserver = runtimeState.Observe201;
+            if (pixelTraceObserver?.PixelTraceEnabled == true
+                && (logicalRow is int traceRow ? traceRow >= pixelTraceObserver.FirstLogicalRow : pixelTraceObserver.FirstLogicalRow <= 1))
+            {
+                try { pixelTraceBeforeFrame = window.CaptureFrame(panelRect); }
+                catch { /* Pixel tracing is diagnostic and must not change scan behavior. */ }
+            }
+            using (pixelTraceBeforeFrame)
+            {
+                if (!window.TryClickProbedCell(selectionBaseline.HasValue ? inputFrame : default, probeGeneration))
+                {
+                    if (resampling) throw NavigationFailure("目标位置反复变化，未点击当前物品。");
+                    resamplingColumn = col;
+                    col--;
+                    continue;
+                }
+                if (pixelTraceBeforeFrame is not null)
+                    pixelTraceObserver?.SafeRecordBeforeFrame(logicalRow, pixelTraceBeforeFrame, probeGeneration);
+            }
+#else
             if (!window.TryClickProbedCell(selectionBaseline.HasValue ? inputFrame : default, probeGeneration))
             {
                 if (resampling) throw NavigationFailure("目标位置反复变化，未点击当前物品。");
@@ -385,6 +408,7 @@ public sealed partial class ScanController
                 col--;
                 continue;
             }
+#endif
             var clickMs = Stopwatch.GetElapsedTime(clickStart).TotalMilliseconds;
             var clicked = window.ActiveMilliseconds;
             var sceneAdaptivePanelFloorEligible = !afterScroll && !currentPostScrollFirstCell && row != 2;
@@ -426,12 +450,18 @@ public sealed partial class ScanController
                 await ConfirmDirectSelectionAsync(window, profile, 1, window.CaptureGeneration, token, allowRestart: true);
                 selectionRefreshPoint = null;
                 previousPanelSignatures = null;
+                previousEarlyBaseline = null;
                 scanLog.WriteEvent("SINGLE_DISC_SELECTED", "logicalRow=1, column=1, stableFrames=2");
             }
 
+#if SCANNER_201_OBSERVE
+            runtimeState.Observe201?.SafeSetPendingCellContext(afterScroll, currentPostScrollFirstCell, resampling);
+#endif
+            var allowEarlyCapture = PanelEarlyCapture201.IsCellEligibleForEarlyCapture(
+                counters.Queued, resampling, checkLevel, bufferedRow is not null);
             using var panelCapture = await CaptureStablePanelWithRetryAsync(panelContext,
                 new PanelTarget(clickPoint, selectionRefreshPoint, pass, row, col, maxColumns, logicalRow),
-                new ClickEvidence(previousPanelSignatures, selectionProbeRect, beforeSelectionSignature),
+                new ClickEvidence(previousPanelSignatures, selectionProbeRect, beforeSelectionSignature, previousEarlyBaseline, allowEarlyCapture, resampling),
                 token, currentPostScrollFirstCell, sceneAdaptivePanelFloorEligible, firstQueuedItem, onlyDisc);
             var clickToReadyMs = window.ActiveMilliseconds - clicked;
             runtimeState.LastPanelEpoch = panelCapture.Generation;
@@ -509,10 +539,14 @@ public sealed partial class ScanController
             var captureRois = rois.Take(panelCapture.VisibleRoiCount).ToArray();
             panelContext.Remember(new(clickPoint, new(row, col)), panelCapture);
             previousPanelSignatures = panelCapture.ProbeSignatures;
+            previousEarlyBaseline = panelCapture.EarlyBaseline;
             ObserveAcceptedPanel(runtimeState, panelCapture, scanLog, currentPostScrollFirstCell);
             rowFingerprint?.AddDetailPanel(col, rarity, panelImage, captureRois);
             if (!selectedForExport)
             {
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeRecordOuterEnqueueStatus("filtered");
+#endif
                 if (bufferedRow is null)
                 {
                     counters.Filtered++;
@@ -558,6 +592,9 @@ public sealed partial class ScanController
                     runtimeState.Positions is null ? null : itemIndex + counters.Filtered), token);
                 panelCapture.TakeImage();
                 enqueueWait.Stop();
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeRecordOuterEnqueueStatus("enqueued", itemIndex);
+#endif
                 runtimeState.LastQueuedPanel = panelCapture.ProbeSignatures;
 
                 if (enqueueWait.ElapsedMilliseconds >= 120)
@@ -565,6 +602,10 @@ public sealed partial class ScanController
                     scanLog.Write($"OCR queue backpressure: waited {enqueueWait.ElapsedMilliseconds}ms to enqueue #{itemIndex}, queueCount={queue.Count}.");
                 }
 
+                if (panelCapture.EarlyCaptureProof is { } earlyProof)
+                {
+                    scanLog.WriteEvent("PANEL_EARLY_CAPTURE_CONFIRMED", earlyProof.FormatEventDetail());
+                }
                 scanLog.WriteEvent("CELL_TIMING", $"index={itemIndex}, pass={pass}, logicalRow={logicalRow?.ToString() ?? "unknown"}, visualRow={row}, col={col}/{maxColumns}, afterScroll={afterScroll}, postScrollFirstCell={currentPostScrollFirstCell}, panelWaitMs={panelCapture.WaitMilliseconds:F1}, enqueueWaitMs={enqueueWait.Elapsed.TotalMilliseconds:F1}, fallback={panelCapture.UsedFallback}, visibleRois={panelCapture.VisibleRoiCount}/{rois.Length}, totalMs={sw.ElapsedMilliseconds}, panelFrames={panelCapture.FrameCount}, changeMs={FormatOptionalMs(panelCapture.ChangeMilliseconds)}, selectionChangeMs={FormatOptionalMs(panelCapture.SelectionChangeMilliseconds)}, fullRoiMs={FormatOptionalMs(panelCapture.FullRoiMilliseconds)}, stableMs={FormatOptionalMs(panelCapture.StableMilliseconds)}, panelTextStableMs={FormatOptionalMs(panelCapture.PanelTextStableMilliseconds)}, panelStableSource={panelCapture.PanelStableSource}, panelStabilityReason={panelCapture.PanelStabilityReason}, targetSelectionStableFrames={panelCapture.TargetSelectionStableFrames}, targetVerificationKind={panelCapture.TargetVerificationKind}, rarityProbeMs={rarityProbeWatch.Elapsed.TotalMilliseconds:F1}, selectionProbeMs={selectionProbeWatch.Elapsed.TotalMilliseconds:F1}, captureMs={panelCapture.CaptureMilliseconds:F1}, signatureMs={panelCapture.SignatureMilliseconds:F1}, visibleRoiMs={panelCapture.VisibleRoiMilliseconds:F1}, frameLoopMs={panelCapture.FrameLoopMilliseconds:F1}, frameToBitmapMs={panelCapture.FrameToBitmapMilliseconds:F1}, bitmapCreatedCount={panelCapture.BitmapCreatedCount}, quickAccept=False, quickRejectReason=disabled, adaptiveThrottleMs={adaptiveThrottleMs}, ocrBacklogBeforeEnqueue={ocrBacklogBeforeEnqueue}, adaptivePanelMinMs={panelCapture.MinimumAcceptMilliseconds}, adaptivePanelSamples={panelCapture.AdaptiveSampleCount}, adaptivePanelReason={panelCapture.AdaptiveReason}, panelAcceptMode={panelCapture.PanelAcceptMode}, postScrollAcceptMode={panelCapture.PostScrollPanelAcceptMode}, panelMinFloorMs={panelCapture.PanelMinAcceptFloorMs}, roiCompleteFrames={panelCapture.RoiCompleteFrames}, selectedStableFrames={panelCapture.SelectedStableFrames}, acceptGateReason={panelCapture.AcceptGateReason}, panelFloorMode={panelCapture.PanelFloorMode}, sameRowPanelFloorMs={panelCapture.SameRowPanelFloorMs}, postScrollPanelFloorMs={panelCapture.PostScrollPanelFloorMs}, panelFloorReason={panelCapture.PanelFloorReason}, floorWaitLimitedMs={panelCapture.FloorWaitLimitedMilliseconds:F1}, panelAcceptElapsedVsFloorMs={panelCapture.PanelAcceptElapsedVsFloorMilliseconds:F1}, scrollTickDelayMs={runtimeState.EffectiveScrollTickDelayMs}, accept={panelCapture.AcceptReason}, moveMs={moveMs:F2}, clickMs={clickMs:F2}, clickToReadyMs={clickToReadyMs}, initialWaitMs={panelCapture.InitialWaitMs:F2}, frameWaitMs={panelCapture.AcquireMs:F2}, sharedReads={panelCapture.SharedReads}");
                 postScrollFirstCellPending = false;
                 var queueMessage = options.ShowDebugImages || itemIndex % 25 == 0

@@ -953,7 +953,8 @@ internal static class RowScrollCoordinator
         int recoveryMs = 0,
         int quietWindowMs = 0,
         Func<long>? elapsedMilliseconds = null,
-        bool endProbe = false)
+        bool endProbe = false,
+        bool allowSettledTwoRows = false)
     {
         ArgumentNullException.ThrowIfNull(issueWheelAsync);
         ArgumentNullException.ThrowIfNull(captureObservationAsync);
@@ -1236,7 +1237,7 @@ internal static class RowScrollCoordinator
             }
         }
 
-        static bool CanAccept(
+        bool CanAccept(
             RowScrollObservation observation,
             int consecutiveFrames,
             ScrollAcceptMode mode)
@@ -1247,15 +1248,17 @@ internal static class RowScrollCoordinator
             }
 
             var evidence = observation.Evidence;
-            var earlyStrongOneRow = mode == ScrollAcceptMode.EarlyOneRow
+            var earlyStrongOneRow = !allowSettledTwoRows
+                && mode == ScrollAcceptMode.EarlyOneRow
                 && evidence.Decision == RowAdvanceDecision.OneRow
                 && evidence.Strong
                 && !evidence.UsesScrollbarPosition;
             return earlyStrongOneRow || consecutiveFrames >= 2;
         }
 
-        static bool IsConfirmedOvershot(RowScrollObservation observation) =>
-            observation.Evidence.Decision == RowAdvanceDecision.TwoRows
+        bool IsConfirmedOvershot(RowScrollObservation observation) =>
+            !allowSettledTwoRows
+            && observation.Evidence.Decision == RowAdvanceDecision.TwoRows
             && (observation.Stable
                 || string.Equals(
                     observation.Evidence.Reason,

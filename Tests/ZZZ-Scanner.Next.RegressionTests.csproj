@@ -9,7 +9,12 @@
     <RootNamespace>ZZZScannerNext.RegressionTests</RootNamespace>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Scanner201Observe)' == 'true'">
+    <DefineConstants>$(DefineConstants);SCANNER_201_OBSERVE</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
+    <Compile Remove="Experiments\**\*.cs" />
     <ProjectReference Include="..\ZZZ-Scanner.Next.csproj" />
     <ProjectReference Include="..\Launcher\ZZZ-Scanner.Helper.csproj" />
     <None Update="Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />

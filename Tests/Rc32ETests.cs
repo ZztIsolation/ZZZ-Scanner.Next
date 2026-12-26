@@ -24,7 +24,7 @@ internal static partial class Program
                 AssertEqual(ScanPace.Normal, observed.Pace);
                 return Task.CompletedTask;
             });
-        foreach (string version in new[] { "1.0.54", "1.0.54-rc3.2-d", "1.0.54-rc3.2-e1", "1.0.54-rc4", "1.0.54-rc4.1-a2", "1.0.54-rc5" })
+        foreach (string version in new[] { "1.0.54", "1.0.54-rc3.2-d", "1.0.54-rc3.2-e1", "1.0.54-rc4", "1.0.54-rc4.1-a2", "1.0.54-rc5", "2.0.1-m3", "2.0.1-s22", "2.0.1-s12", "2.0.1" })
         {
             foreach (string issue in new[] { "normal", "missing-return", "generation", "no-traversal", "duplicate-traversal", "wrong-traversal" })
                 yield return ($"RC3.2-E {version} {issue}", () =>
@@ -52,13 +52,22 @@ internal static partial class Program
         yield return ("RC3.2-E ambiguous or unsupported stamps", () =>
         {
             AssertTrue(ScanBenchmark.ReadEvidenceLevel("pid=1, candidate=1.0.54") == ScanBenchmark.EvidenceLevel.Viewport);
+            AssertTrue(ScanBenchmark.ReadEvidenceLevel("pid=1, candidate=2.0.1-m3") == ScanBenchmark.EvidenceLevel.Viewport);
+            AssertTrue(ScanBenchmark.ReadEvidenceLevel("pid=1, candidate=2.0.1-s22") == ScanBenchmark.EvidenceLevel.VerifiedTwoRow);
+            AssertTrue(ScanBenchmark.ReadEvidenceLevel("pid=1, candidate=2.0.1-s12") == ScanBenchmark.EvidenceLevel.EarlyPanel);
+            AssertTrue(ScanBenchmark.ReadEvidenceLevel("pid=1, candidate=2.0.1") == ScanBenchmark.EvidenceLevel.EarlyPanel);
             foreach (var stamp in new[] { "", "candidate=", "candidate=1.0.54!", "candidate=1.0.54-",
                 "candidate=1.0.54-final", "candidate=1.0.54.0", "candidate=1.0.55",
                 "candidate=1.0.54-rc3.2-e1!", "candidate=1.0.54-rc4, candidate=1.0.54-rc3",
-                "candidate=1.0.54, candidate=1.0.54-rc5", "candidate=1.0.54-rc99" })
+                "candidate=1.0.54, candidate=1.0.54-rc5", "candidate=1.0.54-rc99",
+                "candidate=2.0.1-s04-observe", "candidate=2.0.1-m3!", "candidate=2.0.1-s22!", "candidate=2.0.1-s12!",
+                "candidate=2.0.1-unknown", "candidate=2.0.1!", "candidate=2.0.1.0", "candidate=2.0.2",
+                "candidate=2.0.1-final", "candidate=2.0.1-m3, candidate=2.0.1-m3" })
                 AssertTrue(ScanBenchmark.ReadEvidenceLevel(stamp) == ScanBenchmark.EvidenceLevel.Unknown, stamp);
             return Task.CompletedTask;
         });
+        yield return ("2.0.1-m3 evidence report with grid_anchor selectionSource", () =>
+            WithRc21Dir(dir => M3FastWinEvidenceReport(dir)));
         yield return ("1.0.54 input reservation concurrency and elevation access denied", () =>
         {
             static ScannerFailureException ExpectBusy(Action action)
