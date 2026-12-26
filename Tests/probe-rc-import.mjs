@@ -221,6 +221,8 @@ for (const timer of ['stop','heartbeat']) {
 for (const [version, reported, expected] of [
   ['1.0.54',{},false], ['1.0.54',{version:'1.0.53'},false],
   ['1.0.53',{version:'1.0.54'},false], ['1.0.53',{},true],
+  ['2.0.1',{},false], ['2.0.1',{version:'1.0.53'},false],
+  ['1.0.53',{version:'2.0.1'},false],
 ]) {
   const h = isolated(sentinel,{version})
   const socket = await h.connect()

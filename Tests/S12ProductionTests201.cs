@@ -1480,6 +1480,13 @@ internal static partial class Program
         AssertTrue(validOut.Contains("current.early_panel_capture_count=3", StringComparison.Ordinal), validOut);
         AssertTrue(validOut.Contains("current.early_panel_direct_swap_count=2", StringComparison.Ordinal), validOut);
 
+        // Formal 2.0.1 stamp must satisfy the exact same EarlyPanel + VerifiedTwoRow + DirectSwap contract.
+        CheckCase("valid-formal-2.0.1", validLines.Select(l => l.Replace("candidate=2.0.1-s12", "candidate=2.0.1", StringComparison.Ordinal)).ToList(), exports, 0, out var formalOut);
+        AssertTrue(formalOut.Contains("current.early_panel_capture_count=3", StringComparison.Ordinal), formalOut);
+        AssertTrue(formalOut.Contains("current.early_panel_direct_swap_count=2", StringComparison.Ordinal), formalOut);
+        CheckCase("formal-2.0.1-minContrast-170", validLines.Select(l => l.Replace("candidate=2.0.1-s12", "candidate=2.0.1", StringComparison.Ordinal).Replace("minContrast=233", "minContrast=170", StringComparison.Ordinal)).ToList(), exports, 1, out _);
+        CheckCase("formal-2.0.1-missing-confirmed", validLines.Where(l => !l.Contains("PANEL_EARLY_CAPTURE_CONFIRMED: mode=direct_swap, logicalRow=2, column=2,", StringComparison.Ordinal)).Select(l => l.Replace("candidate=2.0.1-s12", "candidate=2.0.1", StringComparison.Ordinal)).ToList(), exports, 1, out _);
+
         // Tamperings: all MUST exit 1
         CheckCase("ds-minContrast-170", validLines.Select(l => l.Replace("minContrast=233", "minContrast=170", StringComparison.Ordinal)).ToList(), exports, 1, out _);
         CheckCase("ds-thirdFrame-bad", validLines.Select(l => l.Replace("thirdFrame=203", "thirdFrame=202", StringComparison.Ordinal)).ToList(), exports, 1, out _);

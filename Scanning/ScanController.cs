@@ -193,7 +193,7 @@ public sealed partial class ScanController
 #if SCANNER_201_OBSERVE
         scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1-s04-observe");
 #else
-        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1-s12");
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1");
 #endif
         scanLog.Write($"SelectionAnchorMode={runtimeState.Anchor.Mode}, SelectionAnchorSource={runtimeState.Anchor.Source}");
 
