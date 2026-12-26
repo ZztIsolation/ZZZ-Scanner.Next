@@ -2,7 +2,7 @@
 
 [进度表](README.md#progress) · [演示复算与根因](#demo) · [复测矩阵](#matrix) · [交付验收](#delivery) · [本轮记录模板](#ledger) · [反例清单](issues.md#open)
 
-**已完成 [S0 真机基线](#live)、[S1.1 离线比较](#s11)、[M1 离线取证](#m1)、[M3 快赢离线门禁](#m3-fastwin)及 [M2–M4 真机与 `S1.2 v3` 终局矩阵](#m2-m4-live)（13/13 门禁全部通过）。** 以下保留各阶段完整比较口径与原始证据索引，当前按精简聚焦路线推进 [S3 定点修复与务实复测](#matrix) 及 [S4 交付验收](#delivery)，其余深挖项已归档至 [2.0.2 延后规划](plan.md#backlog-202)。
+**已完成 [S0 真机基线](#live)、[S1.1 离线比较](#s11)、[M1 离线取证](#m1)、[M3 快赢离线门禁](#m3-fastwin)、[M2–M4 真机与 `S1.2 v3` 终局矩阵](#m2-m4-live)及 [S3.0～S4.3 收工实测与本地签收](#s43-closeout)。** 当前状态为**本地验收就绪 / 待发布**，停在 S4.4 远端授权前。其余深挖项已归档至 [2.0.2 延后规划](plan.md#backlog-202)。
 
 <a id="time"></a>
 ## 1　先统一计时和正确性
@@ -750,3 +750,72 @@ Kimi 新增 `Tests/S2OfflineEvidence201.cs` 并由 `Tests/Program.cs` 默认回�
 | 性能 | 逐轮耗时、计时资格、P95/P99、长停顿、复访、双行与早采、降速起因和恢复、最慢轮 |
 | 审查 | 实施者、自测、独立复核者与结论、发现项、修正后复审、缺测和保留意见 |
 | 交接 | 保留或撤下、下一轮前置条件、尚未获准的操作、回退点。发布阶段补充 PR、CI、制品和线上验证记录 |
+
+<a id="s43-closeout"></a>
+## 14　S3.0～S4.3 收工实测与本地签收记录 · 2026-12-26
+
+**阶段结论：`本地验收就绪 / 待发布`（S4.4～S4.5 待用户授权执行）。** 本节所有数据均来自本机隔离工作区及 `Experiments/2.0.1/` 只读证据目录。
+
+### 14.1　提交基线与正式本地候选制品
+
+| 项目 | 身份与 SHA-256 |
+| --- | --- |
+| Scanner 开发仓库 `ZZZ-Scanner.Next-201` | 分支 `feat/scanner-2.0.1-speed`：`09997db`（S3.0 标签 `checkpoint/2.0.1-s12-v3`）→ `69eabe2`（S3.1 三项修复）→ `4fd2894`（S4.1 版本/证据链对齐）→ **`26303d5`**（S4.2 修复滚动条行距估算，完整 SHA `26303d59d3472748e8b3c5bb7d3bc1dbd6c9a3e7`） |
+| 计算器隔离仓库 `zzz_calculator-scanner-201` | 分支 `feat/scanner-2.0.1-manifest`：**`2beb345`**（放开 `2.0.1` 与 `1.0.54` 双向切换） |
+| S4.2 正式本地双包（基于 `26303d5`） | `Experiments/2.0.1/S42-pkg-20261226-162156/`：`scanner-manifest-2.0.1.json`（`3D594C2EA70F6BB255B290C152E4D5CB60C24BDFDD7CD9DE10676DF4977CE5B5`）、`publish-report-2.0.1.json`（`FA67A46E725CE956E8785FA1733DFB6578A61B89FAE446FF8BC972A34A8009B3`） |
+| 精简包 `win-x64-fdd` | `21,979,356` 字节，ZIP `949f6159e0725b2c975b67e2054db4b030d38dc02f58e8800014a67677093a02`，`ZZZ-Scanner.Next.dll` `083BD090449422B16D623FE33E0B64F7C5E021707441B441C0E6BA8F3A0E8748`，内置 OCR 冒烟 `1043 ms` |
+| 完整包 `win-x64-self-contained` | `85,048,261` 字节，ZIP `f18110546d8a5d841326de4ff7bb823eb810dc87fb5a1f50d02d10c992a61dd3`，`ZZZ-Scanner.Next.exe` `45F18D4DECA5DFCD7BD7C95824A00EA4266258A0997473D491495388DF95C7D9`，内置 OCR 冒烟 `1275 ms` |
+| 冻结依赖 | Helper `1.4.0`（`9,005,056` 字节，`09b2dc831e9489e831467ad42773d9c89f322cc3da56e122ca0bf0e322264a75`）、OCR 模型 `70ca955eba4729651da42e7cbcc69aaf41a601939ee5ffaa7a90efdfcd13db6d`、VC 运行库 `14.44.35211.0` |
+
+### 14.2　S3.1、S4.1 与 S4.2（行距修复后）离线门禁
+
+| 批次 | 提交与证据目录 | 关键结果 |
+| --- | --- | --- |
+| S3.1 三项修复 | `69eabe2` · `S31-offline-20261226-132509` | 默认回归 **`530/530`**、`test-rc-offline.ps1 -RequireFixtures`（含 16 组真实 OCR `PanelReplay`）、`Test-S12LayeredEval.ps1`、`Test-S04Observe201.ps1`（`18/16/1/1`）全通 |
+| S4.1 版本与证据链对齐 | `4fd2894` · `S41-offline-20261226-140639` | 默认回归 **`536/536`**、干净副本 `test-rc-offline.ps1 -RequireFixtures`、`Test-S12LayeredEval.ps1`、`Test-S04Observe201.ps1`（`18/16/1/1`）、历史 `1.0.54` `fullb` `Test-RcEvidence.ps1` **`25/25`** 全通 |
+| S4.2 行距修复 | `26303d5` · `S42-pitchfix-offline-20261226-161010` | 主工程与测试工程零警告构建、默认回归 **`537/537`**、`AssemblyVersion=2.0.1.0`、`ProducerStamp=2.0.1`；干净副本 `test-rc-offline.ps1 -RequireFixtures`、`Test-S12LayeredEval.ps1`、`Test-S04Observe201.ps1`（`18/16/1/1`）、历史 `1.0.54` `fullb` `Test-RcEvidence.ps1` **`25/25`** 全通 |
+
+### 14.3　S3.2 与 S4.2 真机确认（含 `fromTop=50` 行距故障定位与修复）
+
+- **S4.2 首轮正式 FDD 故障（`4fd2894` · `S42-live-20261226-141946/S42-live-full`）**：扫至第 468 件（`fromTop=50 → 52` 双行滚动）触发 `ROW_SCROLL_OVERSHOT_BLOCKED: reason=unsafe_shift` 安全中止（468 件完整排空，0 错读 0 失败）。根因为 `ScrollRecovery._pitch` 仅保存单行整数位移并取整数中位数，在 `5/6` 像素交替区间经连续两次 `5px`（`46→47`、`49→50`）后中位数由 `6.0` 翻转为 `5.0`，导致实际 `12px` 双行滚动按 `|12/5.0 - 2| = 0.40 > 0.35` 被误拦。
+- **修复（`26303d5`）**：`ScrollRecovery` 改为存储 `delta / (double)rows` 浮点步距，纳入经确认的双行样本，并按中位数 `±1.0` 像素内点（`>=2/3`）计算浮点均值；`OvershootRecovery.Observe` 的 `0.35` 容差、2 帧稳定与锚点/签名校验保持不放宽。
+
+| 批次与轮次 | 件数 / 耗时 / 吞吐 | 导出摘要前缀 | 关键诊断 |
+| --- | --- | --- | --- |
+| **S3.2（`13:33–13:59`，游戏私有内存 `12.5 GiB`）** | | | |
+| `R0-A-now-full`（冻结 `1.0.54`） | 986 / `342.713s` / `2.877 盘/秒` | `94DB7A8BFCBED900` | 同窗对照，0 失败 0 缺件 |
+| `R0-A-now-lv15`（冻结 `1.0.54`） | 636 / `225.718s` / `2.818 盘/秒` | `F47465A3FED0DEE4` | 精确停 `#637` |
+| `R1-fast-200`（`69eabe2`） | 200 / `52.591s` / `3.803 盘/秒` | `D4D235C290C5D185` | `degraded=0`、`recheck=0`、`s12_early=79`、`s12_direct=54`、`twoRow=40` |
+| `R1-nofast-36`（`69eabe2`，非高速） | 36 / `17.673s` / `2.037 盘/秒` | `1A69819AA77441E8` | `s12_early=0`、`s12_direct=0`、`twoRow=0`（安全回退原路径） |
+| `R1-gdi-36`（`69eabe2`，GDI） | 36 / `16.461s` / `2.187 盘/秒` | `1A69819AA77441E8` | `s12_early=0`、`s12_direct=0`、`twoRow=0`（安全回退原路径） |
+| `R2-full-1` / `R2-full-2`（`69eabe2`） | 986 / `234.442s` (`4.206`) · `236.501s` (`4.169`) | `94DB7A8BFCBED900` | 中位 `235.472s`（较 `R0-A-now` −31.29%）；`degraded=0`、`recheck=0`、`R3-tamper 25/25` |
+| `R2-lv15-1` / `R2-lv15-2`（`69eabe2`） | 636 / `139.741s` (`4.551`) · `141.150s` (`4.506`) | `F47465A3FED0DEE4` | 中位 `140.446s`（较 `R0-A-now` −37.78%）；`degraded=0`、`recheck=0` |
+| **S4.2 正式双包（`16:28–16:44`，`26303d5`，游戏私有内存 `12.8 GiB`）** | | | |
+| `S42-fdd-full-1` | 986 / `271.020s` / `3.638 盘/秒` | `94DB7A8BFCBED900` | `verify-rc-scan -RequireTiming` PASS；`degraded=0`、`recheck=0`、`overshot=0`、`blanks=8`（125～609ms）、`returns=3`、`pitch=[5.556..5.778]` |
+| `S42-fdd-full-2` | 986 / `251.132s` / `3.926 盘/秒` | `94DB7A8BFCBED900` | `verify-rc-scan -RequireTiming` PASS；`degraded=0`、`recheck=0`、`overshot=0`、`blanks=4`（125～204ms）、`returns=2`（`#652` 6063ms）、`pitch=[5.611..5.750]` |
+| `S42-fdd-lv15-1` | 636 / `166.365s` / `3.823 盘/秒` | `F47465A3FED0DEE4` | `verify-rc-scan -RequireTiming` PASS；`degraded=0`、`recheck=0`、`overshot=0`、`blanks=0`、`returns=1`、`pitch=[5.667..5.750]` |
+| `S42-fdd-lv15-2` | 636 / `163.526s` / `3.889 盘/秒` | `F47465A3FED0DEE4` | `verify-rc-scan -RequireTiming` PASS；`degraded=0`、`recheck=0`、`overshot=0`、`blanks=1`（125ms）、`returns=1`、`pitch=[5.611..5.750]` |
+| `S42-tamper`（`S42-fdd-full-1` 副本） | `Test-RcEvidence.ps1` | — | **`25/25 PASS`**，含无后缀 `2.0.1` 降级篡改命中拒绝（`downgrade 日志版本与采集 DLL 不符。`） |
+| `S42-sc-36`（完整包 EXE 直启） | 36 / `16.499s` / `2.182 盘/秒` | 与 A1 前 36 件精确一致 | `--ocr-runtime-smoke` exit 0；日志 `candidate=2.0.1`，不依赖 `dotnet.exe` |
+
+**负载波动诚实说明**：`04:40`（`S12v3`）游戏私有内存 `8.2 GiB` / CPU `21–22%`，`13:35`（`S32`）升至 `12.5 GiB` / CPU `30–38%`，`16:30`（`S42`）升至 `12.8 GiB` / CPU `30–34%`（且 `S42` 中出现多笔 `125–609ms` 真实长空白与 `#154` 滚后首格复访），单格 `p50` 相应从 `145ms → 175–180ms → 192–200ms`。`16:30` 窗口未重跑 `1.0.54` 对照，因此不宣称跨窗口纯算法增速差异；同窗口有效对比仍以 `04:40` 与 `13:35` 两组配对为准。
+
+### 14.4　S4.2 跨仓切换、Helper `1.4.0`、隔离浏览器 E2E 与升级回退演练
+
+| 验证项 | 关键结果与证据 |
+| --- | --- |
+| 计算器临时克隆切换 + 网页门禁 + 回退 | `1.0.54 → 2.0.1`（`manifestSha256=3d594c2ea7...`）：`repository-integrity`（218 资源）、`scanner-bridge`、`npm run test:webapp`（`116` 文件 / `1668` 用例全过）、`npm run build:webapp`（45.58s，未覆盖清单）全部通过；随后回退 `1.0.54`（`9c6dcef57c...`）并复验 `repository-integrity` 与 `scanner-bridge` 通过 |
+| `Probe-RcRound3.ps1`（`run-ca12222b334a4955aebf454a2154b78a`） | `nav` 33/0、`cap` 36/0、`ocr` 79/0、`schedule` 26/0、`import` 80/0；`end` 19 项仅含 2 项既有冻结 Helper `1.4.0` `END-03` 阻塞退出例外（`scan_complete/blocked-exit`、`scan_error/blocked-exit`，`knownFrozenHelperDefect=True`） |
+| `probe-rc-browser.mjs`（正式 `2.0.1` FDD DLL） | **`118 cases, 0 failures`**（含 `S18-modern-201` 与 `X13` 恢复用例） |
+| `Probe-RcProcesses.ps1 -ReleaseDir` | 通过（Helper `1.4.0` 选包并校验哈希，报 `scannerVersion=2.0.1`） |
+| `Probe-RcProcesses.ps1 -DelayedFixture` | 通过（并发 `scan_busy`、心跳、取消 `scan_stop_ack`、断连与异常退出） |
+| 真机 Helper `1.4.0` + 隔离 Chromium E2E（`probe-rc-live.mjs`） | `passed=True`（协议 v5 + 正式 `2.0.1`）：第 1 轮第 5 件取消（`warning` / `scan_cancelled` / 保留 5 件与原盘），同连接第 2 轮完成 30 件导入（`complete` / `item_limit_reached` / 前缀一致且落盘 IndexedDB） |
+| Helper 运行时升级与回退演练（`S42-e2e-20261226-164513/upgrade-drill/report.json`） | `1.0.54`（`FA83FF3E...`）→ `2.0.1`（`083BD090...`）→ `1.0.54`（`FA83FF3E...`）三步均精确匹配哈希，回退后 `active-runtime.txt` 切回 `1.0.54` 且仅保留 `1.0.54` 目录 |
+
+### 14.5　S4.3 独立只读审查与未测/待授权项
+
+- **独立只读代码与发布边界审查**：结论 **`PASS WITH MINOR NOTES`**（0 P0 / 0 P1 / 3 P2）。
+  - 核对通过项：暗谷 `<120ms` 永不接受空白帧、`Uneven` 解耦不弱化真同盘/平移/布局/滚后首格/会话/`Slow` 保护、环境白名单动态门控早采与双行、浮点行距均值与 `OvershootRecovery` `0.35` 容差、`PanelContext.Remember` 跳过早采帧、默认构建严格隔离 `SCANNER_201_OBSERVE`、`Launcher/` 仅含 `Experiments/**/*.cs` 排除、无敏感信息或私图入库、`rc-evidence-versions.json` 与 `switch-scanner-manifest.mjs` 精确放行与拒绝规则、`docs/CHANGELOG.md` 描述一致。
+  - P2 记录（不阻塞本地签收）：① `DxgiDesktopCaptureSource.AcquireMilliseconds` 按窗口全局累加（含非面板辅助截图），建议后续小版本收紧为仅面板截图增量；② `Tests/Test-S12LayeredEval.ps1:67` 含本机绝对路径硬编码，建议 S4.4 推公网 PR 前移除；③ `PanelCapture` 弱变化分支未复用 `cachedRoiVisibility`、`switch-scanner-manifest.mjs` 对 `packageUrls[1..3]` 未额外绑版本号。
+- **未测范围声明**：多分辨率（非 1920×1080）、异 DPI（非 96）、云绝区零、无 .NET 8 桌面运行时的干净 Windows 实机安装包选择、以及真实线上部署与 CDN 回读均未执行；未验证环境在运行时自动退回 `1.0.54` 保守原路径。
+- **停止边界**：尚未执行 `git push`、打正式 tag、提 PR、合并主线、运行 GitHub 发布工作流或切换线上计算器清单；需用户明确授权后进入 S4.4。
