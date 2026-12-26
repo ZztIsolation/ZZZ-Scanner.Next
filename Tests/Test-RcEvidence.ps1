@@ -123,7 +123,7 @@ if (Select-String -LiteralPath (Join-Path $original 'scan.log') -Pattern 'VIEWPO
         }
         $expectFailure['downgrade'] = '日志版本与采集 DLL 不符'
         $tests['downgrade'] = {
-            $log.Value = $log.Value -replace 'candidate=1\.0\.54(?:-rc\S+)?(?=\s|,|$)', 'candidate=1.0.54-rc3.2-c'
+            $log.Value = $log.Value -replace 'candidate=(?:1\.0\.54(?:-rc\S+)?|2\.0\.1-[\w.-]+)(?=\s|,|$)', 'candidate=1.0.54-rc3.2-c'
             $log.Value = $log.Value.Replace('VIEWPORT_CONFIRMED:', 'LOST:')
         }
         $expectFailure['missingBottom'] = '视口验证不完整'

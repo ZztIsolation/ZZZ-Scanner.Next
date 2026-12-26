@@ -1,5 +1,97 @@
 namespace ZZZScannerNext.Scanning;
 
+internal enum ScrollbarTrackClickProgress
+{
+    Advanced,
+    ReachedNearTop,
+    Stalled,
+    Abort
+}
+
+internal static class ScrollbarTrackResetPolicy
+{
+    internal const int MaxTrackClicks = 16;
+    internal const int MinTrackClickGapPx = 45;
+    internal const int TrackClickDurationMs = 65;
+    internal const int TrackClickSettleMs = 200;
+    internal const int MaxStalledTrackClicks = 2;
+    internal const int MaxNearTopWheelTicks = 12;
+    internal const int NearTopWheelDelayMs = 115;
+    internal const int NearTopCheckStride = 2;
+
+    internal static bool CanClickTrackAboveThumb(bool thumbFound, int thumbStartY, int thumbEndY,
+        int scrollTopY, int scrollBottomY) =>
+        thumbFound
+        && thumbEndY - thumbStartY >= 4
+        && thumbStartY - scrollTopY >= MinTrackClickGapPx
+        && thumbEndY <= scrollBottomY + 2;
+
+    internal static ScrollbarTrackClickProgress EvaluateTrackClickProgress(int beforeStartY, bool afterFound,
+        int afterStartY, bool sameGeneration, int scrollTopY, ref int stalledClicks)
+    {
+        if (!sameGeneration || !afterFound || afterStartY > beforeStartY
+            || stalledClicks >= MaxStalledTrackClicks)
+        {
+            return ScrollbarTrackClickProgress.Abort;
+        }
+        if (afterStartY <= scrollTopY + 1 || NeedsNearTopWheel(true, afterStartY, scrollTopY))
+        {
+            stalledClicks = 0;
+            return ScrollbarTrackClickProgress.ReachedNearTop;
+        }
+        if (afterStartY < beforeStartY)
+        {
+            stalledClicks = 0;
+            return ScrollbarTrackClickProgress.Advanced;
+        }
+        stalledClicks++;
+        return stalledClicks >= MaxStalledTrackClicks
+            ? ScrollbarTrackClickProgress.Stalled
+            : ScrollbarTrackClickProgress.Advanced;
+    }
+
+    internal static bool NeedsNearTopWheel(bool thumbFound, int thumbStartY, int scrollTopY) =>
+        thumbFound && thumbStartY > scrollTopY + 1
+        && thumbStartY - scrollTopY < MinTrackClickGapPx;
+}
+
+internal static class FixedTwoRowScrollPolicy
+{
+    internal const int MinTopRowForTwoRow = 6;
+    internal const int MinRowsMarginToBottom = 4;
+    internal const int TwoRowDetentCount = 2;
+    internal const int TwoRowDetentIntervalMs = 55;
+    internal const int MinTwoRowSettleBudgetMs = 650;
+
+    internal static bool CanRequestTwoRows(
+        bool allowTwoRows,
+        bool anchorActive,
+        bool probeEnd,
+        bool dxgiActive,
+        ScanPace pace,
+        int visibleTopLogicalRow,
+        int maxVisibleTop,
+        SelectionAnchorObservation? baselineAnchor,
+        ScanController.ScrollbarThumbProbe beforeScrollbar,
+        double scrollbarPixelsPerRow,
+        int scrollBottomY) =>
+        allowTwoRows
+        && anchorActive
+        && !probeEnd
+        && dxgiActive
+        && pace == ScanPace.Normal
+        && visibleTopLogicalRow >= MinTopRowForTwoRow
+        && visibleTopLogicalRow + 2 <= maxVisibleTop - 2
+        && baselineAnchor is { Unique: true, Row: 3 }
+        && beforeScrollbar.Found
+        && scrollbarPixelsPerRow >= 2
+        && double.IsFinite(scrollbarPixelsPerRow)
+        && scrollBottomY - beforeScrollbar.EndY >= MinRowsMarginToBottom * (scrollbarPixelsPerRow < 4 ? scrollbarPixelsPerRow + 1 : scrollbarPixelsPerRow);
+
+    internal static int DetentsForTick(bool requestTwoRows, int tick) =>
+        requestTwoRows && tick == 1 ? TwoRowDetentCount : 1;
+}
+
 // Per-window history only. Deadlines affect slow observations, never the earliest acceptance.
 internal sealed class ScrollRecovery
 {

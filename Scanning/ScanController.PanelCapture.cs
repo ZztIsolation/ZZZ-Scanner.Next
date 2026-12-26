@@ -261,8 +261,12 @@ public sealed partial class ScanController
     {
         // Scoped to one visual row. Only cells already checked on this viewport are eligible.
         private readonly List<(PanelLocation Location, PanelSnapshot Snapshot)> seen = [];
-        internal void Remember(PanelLocation location, PanelCapture capture) =>
+        internal void Remember(PanelLocation location, PanelCapture capture)
+        {
+            // Mid-fade dark-trough early captures have dimmer 8x4 probe luminance than settled frames.
+            if (capture.EarlyBaseline?.WasEarlyCaptured == true) return;
             seen.Add((location, new PanelSnapshot(capture)));
+        }
 
         internal (PanelLocation Location, PanelSnapshot? Snapshot) FindWitness(PanelCapture current, PanelLocation fallback)
         {
@@ -282,7 +286,13 @@ public sealed partial class ScanController
     internal readonly record struct PanelTarget(Point Click, PanelLocation? Neighbor, int Pass, int Row, int Column,
         int Columns, int? LogicalRow);
 
-    internal readonly record struct ClickEvidence(ImageSignature[]? Previous, Rectangle Region, ImageSignature Border);
+    internal readonly record struct ClickEvidence(
+        ImageSignature[]? Previous,
+        Rectangle Region,
+        ImageSignature Border,
+        S12EarlyBaseline? EarlyBaseline = null,
+        bool AllowEarlyCapture = false,
+        bool Resampling = false);
 
     internal static async Task<PanelCapture> CaptureStablePanelWithRetryAsync(PanelContext context,
         PanelTarget target, ClickEvidence evidence, CancellationToken token, bool postScrollFirstCell,
@@ -304,13 +314,19 @@ public sealed partial class ScanController
                         evidence.Previous, evidence.Region, evidence.Border, runtime, log, token,
                         postScrollFirstCell, sceneAdaptivePanelFloorEligible, onlyDisc: onlyDisc,
                         cell: logicalRow.HasValue ? new CellAddress(logicalRow.Value, col) : null,
-                        expectedSelection: new(row, col));
+                        expectedSelection: new(row, col),
+                        previousEarlyBaseline: evidence.EarlyBaseline,
+                        allowEarlyCapture: evidence.AllowEarlyCapture,
+                        resampling: evidence.Resampling);
                     // The first-pair fast path leaves tile 1 selected although tile 2
                     // was queued last. A filtered tile can also change the baseline.
                     if (target.Neighbor.HasValue && runtime.LastQueuedPanel is { } last
                         && !ReferenceEquals(last, evidence.Previous)
                         && ProbeChangeDistance(last, accepted.ProbeSignatures) <= PanelChangeTolerance)
                     {
+#if SCANNER_201_OBSERVE
+                        runtime.Observe201?.SafeRecordOuterDiscarded("matching_last_queued_panel");
+#endif
                         accepted.Dispose();
                         accepted = null;
                     }
@@ -325,6 +341,9 @@ public sealed partial class ScanController
                         : ex is StalePanelException ? "PANEL_STALE_RETRY" : "PANEL_CAPTURE_RETRY";
                     log.WriteEvent(kind, $"pass={pass}, logicalRow={logicalRow}, visualRow={row}, col={col}/{columns}, reason={SanitizeLogValue(ex.Message)}");
                     runtime.PanelStability.MarkSafetyFallback();
+#if SCANNER_201_OBSERVE
+                    runtime.Observe201?.SafeRecordOuterDiscarded(kind);
+#endif
                 }
             }
 
@@ -337,6 +356,10 @@ public sealed partial class ScanController
             if (runtime.AdaptiveTimingActive && !accepted.SlowReported &&
                 runtime.Pacing.Observe(accepted.WaitMilliseconds, accepted.ChangeMilliseconds, recovered, accepted.SawBlank))
                 log.WriteEvent("SCAN_PACING", $"pace={runtime.Pacing.Pace}, row={logicalRow}, col={col}");
+#if SCANNER_201_OBSERVE
+            runtime.Observe201?.SafeRecordOuterAdopted(
+                logicalRow, col, accepted.VisibleRoiCount, accepted.Generation, recovered, onlyDisc);
+#endif
             return accepted;
         }
         catch (TimeoutException ex)
@@ -388,7 +411,7 @@ public sealed partial class ScanController
 
     private readonly record struct CellAddress(int Row, int Column);
 
-    private sealed record DetailCandidate(ImageSignature[] Probes, int Visible, int Distance, ImageSignature? Border, long Sequence)
+    private sealed record DetailCandidate(ImageSignature[] Probes, int Visible, int Distance, ImageSignature? Border, long Sequence, bool GridSelected)
     {
         internal static ImageSignature? ReadBorder(IPanelWindow window, Rectangle rect, long sequence, int generation)
         {
@@ -404,18 +427,23 @@ public sealed partial class ScanController
                 if (PanelChangeEvidence.ConfirmedChange(baseline[i].Text, Probes[i].Text, next.Probes[i].Text, image, fields[i]))
                     changedFields++;
 
-            var onTarget = Border is { } first && next.Border is { } second
+            bool borderOnTarget = Border is { } first && next.Border is { } second
                 && SignatureDistance(beforeSelection, first) > PanelChangeTolerance
                 && SignatureDistance(beforeSelection, second) > PanelChangeTolerance
                 && SignatureDistance(first, second) <= ListStableTolerance;
+            bool gridOnTarget = !borderOnTarget && GridSelected && next.GridSelected;
+            bool onTarget = borderOnTarget || gridOnTarget;
             var sameSession = baseline[2].Generation == generation && Probes[2].Generation == generation
                 && next.Probes[2].Generation == generation;
-            var accepted = Sequence > 0 && next.Sequence > Sequence && PanelChangeEvidence.MayAccept(Visible, Math.Min(Distance, next.Distance),
+            var accepted = Sequence > 0 && next.Sequence > Sequence && Distance <= PanelChangeTolerance
+                && PanelChangeEvidence.MayAccept(Visible, Math.Min(Distance, next.Distance),
                 changedFields, onTarget, sameSession, pace);
-            log.WriteEvent("PANEL_DETAIL_CHECK", $"logicalRow={cell.Row}, column={cell.Column}, generation={generation}, sameSession={sameSession}, firstFrame={Sequence}, secondFrame={next.Sequence}, firstDistance={Distance}, changedFields={changedFields}, distance={next.Distance}, fields={Visible}, onTarget={onTarget}, accepted={accepted}");
+            log.WriteEvent("PANEL_DETAIL_CHECK", $"logicalRow={cell.Row}, column={cell.Column}, generation={generation}, sameSession={sameSession}, firstFrame={Sequence}, secondFrame={next.Sequence}, firstDistance={Distance}, changedFields={changedFields}, distance={next.Distance}, fields={Visible}, onTarget={onTarget}, accepted={accepted}, selectionSource={(borderOnTarget ? "border" : gridOnTarget ? "grid_anchor" : "none")}");
             return accepted;
         }
     }
+
+    private sealed record WeakChangeCandidate(byte[]?[] Text, int Visible, long Sequence, int Generation, bool GridSelected);
 
     internal sealed class PanelGeometry(Rectangle panel, Rectangle change, IReadOnlyList<CvRect> fields,
         IReadOnlyList<string> keys)
@@ -450,7 +478,10 @@ public sealed partial class ScanController
         bool postScrollFirstCell,
         bool sceneAdaptivePanelFloorEligible,
         int? timeoutOverrideMs = null, bool onlyDisc = false, CellAddress? cell = null,
-        SelectionGridCell? visit = null, SelectionGridCell? expectedSelection = null)
+        SelectionGridCell? visit = null, SelectionGridCell? expectedSelection = null,
+        S12EarlyBaseline? previousEarlyBaseline = null,
+        bool allowEarlyCapture = false,
+        bool resampling = false)
     {
         var pacing = runtimeState.Pacing;
         var directSelection = onlyDisc || visit.HasValue;
@@ -490,7 +521,6 @@ public sealed partial class ScanController
         var requiredStableFrames = panelTiming.RequiredStableFrames;
         var settling = Stopwatch.GetTimestamp();
         var panelGeneration = window.CaptureGeneration;
-        var settle = window.DelayAsync(settleDelay, token);
         var roiCompleteFrames = 0;
         var layout = runtimeState.Layout;
         if (layout is null || !layout.Matches(panelRect, panelChangeProbeRect, rois))
@@ -499,6 +529,30 @@ public sealed partial class ScanController
         var stableProbeRects = stabilityDecision.Source == PanelStabilitySource.TextCore
             ? Array.Empty<Rectangle>() : layout.Stable;
         var textCoreStableProbeRects = layout.TextCore;
+#if SCANNER_201_OBSERVE
+        runtimeState.Observe201?.SafeSetPixelTraceGeometry(panelRect.Size, rois);
+        var observeModeActive = runtimeState.Observe201 is not null;
+#else
+        const bool observeModeActive = false;
+#endif
+        var s12Eligible = PanelEarlyCapture201.CanEnableEarlyCapture(
+            directSelection: onlyDisc || visit.HasValue,
+            onlyDisc: onlyDisc,
+            postScrollFirstCell: postScrollFirstCell,
+            firstQueuedItem: false,
+            resampling: resampling,
+            allowEarlyCapture: allowEarlyCapture,
+            dxgiActive: string.Equals(window.ActiveCaptureMode, "dxgi", StringComparison.OrdinalIgnoreCase),
+            pace: pacing.Pace,
+            roisCount: rois.Count,
+            fullPanelProbeCount: fullPanelProbeRects.Length,
+            beforeBaseline: previousEarlyBaseline,
+            panelGeneration: panelGeneration,
+            observeModeActive: observeModeActive);
+        var s12State = s12Eligible && previousEarlyBaseline is { } s12Before
+            ? new S12EarlyCaptureState(s12Before.Features, panelGeneration, rois, allowDirectSwap: s12Before.WasEarlyCaptured)
+            : null;
+        var settle = s12Eligible ? Task.CompletedTask : window.DelayAsync(settleDelay, token);
         var initialGate = PanelCaptureGate.Initialize(previousPanelSignatures is not null);
         var sawPanelChange = directSelection || initialGate.SawPanelChange;
         var panelChangedFromBaseline = directSelection;
@@ -542,6 +596,19 @@ public sealed partial class ScanController
         var initialWaitMs = Stopwatch.GetElapsedTime(settling).TotalMilliseconds;
         var start = window.ActiveMilliseconds;
         var initialAcquire = window.AcquireMilliseconds;
+#if SCANNER_201_OBSERVE
+        var obsCell201 = runtimeState.Observe201?.SafeBeginCell(
+            cell?.Row,
+            (visit ?? expectedSelection)?.Row ?? 0,
+            cell?.Column ?? (visit ?? expectedSelection)?.Column ?? 0,
+            postScrollFirstCell,
+            directSelection,
+            panelGeneration,
+            window.ActiveCaptureMode,
+            changedMinimumAcceptMs,
+            initialWaitMs,
+            rois.Count);
+#endif
         int sharedReads = 0;
         long selectionFrame = 0;
         var lastPanelFrameSequence = -1L;
@@ -570,6 +637,8 @@ public sealed partial class ScanController
         }
         DetailCandidate? similarCandidate = null;
         bool reviewPending = false;
+        int? reviewVisibleCount = null;
+        WeakChangeCandidate? weakChangeCandidate = null;
         var cachedUnchangedMilliseconds = 0.0;
 
         bool ObserveSelectionChange(double elapsed)
@@ -621,10 +690,27 @@ public sealed partial class ScanController
             captureMilliseconds += captureWatch.Elapsed.TotalMilliseconds;
             var elapsedMilliseconds = (double)(window.ActiveMilliseconds - start);
             if (window.CaptureGeneration != panelGeneration)
+            {
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeFailCell(obsCell201, "capture_generation_changed", window.CaptureGeneration);
+#endif
                 throw new StalePanelException("截图环境变化，重新确认当前驱动盘。");
+            }
             var panelFresh = FrameFreshness.IsDistinctNewFrame(image, lastPanelFrameSequence);
             if (!panelFresh)
             {
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeRecordFrame(
+                    obsCell201, frameCount, elapsedMilliseconds, image, window.CaptureGeneration,
+                    isDistinctNewFrame: false, hasPanelSignal: false, sawPanelChange: sawPanelChange,
+                    panelChangeDistance: null, selectionChanged: selectionChanged, selectionStable: selectionEvidenceGate.Stable,
+                    selectionStableFrames: selectionEvidenceGate.StableFrames, visibleRoiCount: 0, validRoiBoundary: false,
+                    roiInvalidReason: "not_distinct_new_frame", roiCompleteFrames: roiCompleteFrames,
+                    requiredRoiBoundaryFrames: RequiredRoiBoundaryFrames(lastVisibleCount, rois.Count, requiredStableFrames),
+                    textCoreStableFrames: textCoreStableProbeFrames, panelStableFrames: stableProbeFrames,
+                    acceptGateReason: "duplicate_or_cached_frame");
+#endif
+                weakChangeCandidate = null;
                 ObserveDelay(elapsedMilliseconds, true);
                 frameLoop.Stop();
                 frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
@@ -638,9 +724,27 @@ public sealed partial class ScanController
             }
 
             selectionFrame = lastPanelFrameSequence = image.FrameSequence;
+            var clickElapsedMs = initialWaitMs + elapsedMilliseconds;
+            VisibleRoiEvaluation? cachedRoiVisibility = null;
             if (!CellObservation.HasPanelSignal(image))
             {
+                if (s12State is { IsActive: true } && image is BgraCapturedFrame blankBgra)
+                {
+                    s12State.ObserveFrame(blankBgra, clickElapsedMs, panelGeneration, hasPanelSignal: false, visibleRois: 0, validBoundary: false);
+                }
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeRecordFrame(
+                    obsCell201, frameCount, elapsedMilliseconds, image, window.CaptureGeneration,
+                    isDistinctNewFrame: true, hasPanelSignal: false, sawPanelChange: sawPanelChange,
+                    panelChangeDistance: null, selectionChanged: selectionChanged, selectionStable: selectionEvidenceGate.Stable,
+                    selectionStableFrames: selectionEvidenceGate.StableFrames, visibleRoiCount: 0, validRoiBoundary: false,
+                    roiInvalidReason: "blank_or_no_panel_signal", roiCompleteFrames: 0,
+                    requiredRoiBoundaryFrames: RequiredRoiBoundaryFrames(0, rois.Count, requiredStableFrames),
+                    textCoreStableFrames: 0, panelStableFrames: 0,
+                    acceptGateReason: "blank_frame");
+#endif
                 similarCandidate = null;
+                weakChangeCandidate = null;
                 ObserveDelay(elapsedMilliseconds, true);
                 // Transition frames are never eligible. Don't charge a prolonged
                 // blackout against the time spent actually observing unchanged text.
@@ -648,6 +752,7 @@ public sealed partial class ScanController
                 if (!blankReported && ScanPacingPolicy.IsDelayedBlank(elapsedMilliseconds, sawPanelChange))
                 {
                     blankReported = true;
+                    s12State?.Disable("delayed_blank");
                     scanLog.WriteEvent("PANEL_BLANK_RETRY", $"elapsedMs={elapsedMilliseconds:F1}, backend={image.BackendName}");
                 }
                 previousStableProbeSignatures = previousTextCoreStableProbeSignatures = null;
@@ -663,12 +768,185 @@ public sealed partial class ScanController
                 continue;
             }
 
-            var signatureWatch = Stopwatch.StartNew();
             ImageSignature[]? changeProbeSignatures = null;
+            if (s12State is { IsActive: true } && image is BgraCapturedFrame s12Bgra)
+            {
+                S12EarlyTrigger s12Trigger;
+                if (!s12State.SawDarkTrough && !s12State.AllowDirectSwap)
+                {
+                    s12Trigger = s12State.ObserveFrame(
+                        s12Bgra, clickElapsedMs, panelGeneration, hasPanelSignal: true, visibleRois: 0, validBoundary: false);
+                }
+                else
+                {
+                    var s12VisWatch = Stopwatch.StartNew();
+                    cachedRoiVisibility = EvaluateVisibleRois(
+                        image,
+                        rois,
+                        roiKeys,
+                        statOffset,
+                        (profile.VisualProbes ?? new VisualProbeOptions()).RowPresence ?? new RowPresenceProbePolicy());
+                    s12VisWatch.Stop();
+                    visibleRoiMilliseconds += s12VisWatch.Elapsed.TotalMilliseconds;
+                    s12Trigger = s12State.ObserveFrame(
+                        s12Bgra, clickElapsedMs, panelGeneration, hasPanelSignal: true,
+                        cachedRoiVisibility.Count, cachedRoiVisibility.ValidBoundary);
+                }
+
+                if (s12Trigger.Triggered)
+                {
+                    ObserveSelectionChange(elapsedMilliseconds);
+                    if (selectionEvidenceGate.Stable)
+                    {
+                        if (runtimeState.Continuity is { } s12Continuity
+                            && !await s12Continuity.StillCurrentAsync(image.FrameSequence, panelGeneration, token, "panel"))
+                        {
+                            s12State.Disable("continuity_lost");
+                            previousStableProbeSignatures = previousTextCoreStableProbeSignatures = null;
+                            stableProbeFrames = textCoreStableProbeFrames = roiCompleteFrames = 0;
+                            lastReadableRoiCount = -1;
+                            similarCandidate = null;
+                            reviewPending = false;
+                            reviewVisibleCount = null;
+                            weakChangeCandidate = null;
+                            throw new StalePanelException("位置已恢复，需复访当前驱动盘。");
+                        }
+
+                        var s12ProbeSignatures = CreateSignatures(image, fullPanelProbeRects);
+                        if (previousPanelSignatures is { Length: > 0 } s12Ref
+                            && PanelMovedWithoutEdit(image, fullPanelProbeRects, s12Ref, s12ProbeSignatures))
+                        {
+                            s12State.Disable("rigid_shift");
+                            changeProbeSignatures = s12ProbeSignatures;
+                        }
+                        else
+                        {
+                            if (expectedSelection.HasValue && runtimeState.Positions is not null
+                                && !SelectedAt(window, profile, expectedSelection.Value, image.FrameSequence, panelGeneration, runtimeState))
+                            {
+                                s12State.Disable("selection_lost");
+                                throw new StalePanelException("读取详情时目标驱动盘的选中位置发生变化。") { SelectionLost = true };
+                            }
+
+                            if (panelGeneration != window.CaptureGeneration)
+                            {
+                                s12State.Disable("session_changed");
+                                throw new StalePanelException("截图环境变化，重新确认当前驱动盘。");
+                            }
+
+                            for (var i = 2; i < s12Trigger.Branch; i++)
+                            {
+                                s12ProbeSignatures[i] = s12ProbeSignatures[i] with
+                                {
+                                    Text = PanelChangeEvidence.Read(image, fullPanelProbeRects[i]),
+                                    Generation = panelGeneration
+                                };
+                            }
+
+                            var s12BaselineWasEarly = !s12Trigger.IsDirectSwap;
+                            var s12EarlyBaseline = s12Trigger.Branch == PanelEarlyCapture201.RequiredRoiCount
+                                && s12Trigger.ActiveFeatures is { Length: PanelEarlyCapture201.RequiredRoiCount } fullFeatures
+                                ? new S12EarlyBaseline(fullFeatures, panelGeneration, WasEarlyCaptured: s12BaselineWasEarly)
+                                : PanelEarlyCapture201.ExtractBaseline(s12Bgra, rois, panelGeneration, wasEarlyCaptured: s12BaselineWasEarly);
+
+                            var s12Mode = s12Trigger.IsDirectSwap ? "direct_swap" : "dark_trough";
+                            var s12AcceptReason = s12Trigger.IsDirectSwap
+                                ? (s12Trigger.Branch == 12 ? "s12_direct_12roi" : "s12_direct_10roi")
+                                : (s12Trigger.Branch == 12 ? "s12_early_12roi" : "s12_early_10roi");
+                            var s12Proof = cell is { Row: > 0 } proofCell
+                                ? new S12EarlyCaptureProof(
+                                    s12Mode,
+                                    proofCell.Row,
+                                    proofCell.Column,
+                                    s12Trigger.Branch,
+                                    s12Trigger.DarkTroughSequence,
+                                    s12Trigger.FirstFrameSequence,
+                                    s12Trigger.SecondFrameSequence,
+                                    s12Trigger.ThirdFrameSequence,
+                                    s12Trigger.MinPairIoU,
+                                    s12Trigger.ChangedRoisVsBefore,
+                                    s12Trigger.MinActiveContrast,
+                                    s12Trigger.Roi10Contrast,
+                                    s12Trigger.Roi11Contrast,
+                                    s12Trigger.ClickElapsedMs,
+                                    panelGeneration)
+                                : null;
+
+                            var s12BitmapWatch = Stopwatch.StartNew();
+                            var s12AcceptedImage = image.ToBitmap();
+                            s12BitmapWatch.Stop();
+                            frameToBitmapMilliseconds += s12BitmapWatch.Elapsed.TotalMilliseconds;
+                            bitmapCreatedCount++;
+                            frameLoop.Stop();
+                            frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
+
+                            var s12WaitMs = (double)(window.ActiveMilliseconds - start);
+                            return new PanelCapture(
+                                s12AcceptedImage,
+                                s12Trigger.Branch,
+                                s12WaitMs,
+                                usedFallback: false,
+                                s12ProbeSignatures,
+                                frameCount,
+                                changeMilliseconds ?? elapsedMilliseconds,
+                                selectionChangeMilliseconds,
+                                fullRoiMilliseconds ?? elapsedMilliseconds,
+                                stableMilliseconds ?? elapsedMilliseconds,
+                                textCoreStableMilliseconds ?? elapsedMilliseconds,
+                                stabilityDecision.SourceName,
+                                stabilityDecision.Reason,
+                                captureMilliseconds,
+                                signatureMilliseconds,
+                                visibleRoiMilliseconds,
+                                frameLoopMilliseconds,
+                                frameToBitmapMilliseconds,
+                                bitmapCreatedCount,
+                                changedMinimumAcceptMs,
+                                requiredStableFrames,
+                                panelTiming.SampleCount,
+                                panelTiming.Reason,
+                                s12AcceptReason,
+                                panelTiming.EffectivePanelAcceptMode,
+                                panelTiming.EffectivePostScrollPanelAcceptMode,
+                                panelTiming.PanelFloorMode,
+                                panelTiming.PanelMinAcceptFloorMs,
+                                panelTiming.SameRowPanelFloorMs,
+                                panelTiming.PostScrollPanelFloorMs,
+                                panelFloorReason,
+                                CalculateFloorWaitLimitedMilliseconds(changedMinimumAcceptMs, elapsedMilliseconds, elapsedMilliseconds, elapsedMilliseconds),
+                                s12WaitMs - changedMinimumAcceptMs,
+                                roiCompleteFrames: s12Trigger.IsDirectSwap ? 3 : 2,
+                                selectedStableFrames: Math.Max(2, selectionEvidenceGate.StableFrames),
+                                targetSelectionStableFrames: selectionEvidenceGate.StableFrames,
+                                TargetVerificationKind.ChangedText,
+                                "ready")
+                            {
+                                Generation = panelGeneration,
+                                InitialWaitMs = initialWaitMs,
+                                SharedReads = sharedReads,
+                                SawBlank = blankReported,
+                                SlowReported = slowReported,
+                                AcquireMs = Math.Max(0, window.AcquireMilliseconds - initialAcquire),
+                                EarlyBaseline = s12EarlyBaseline,
+                                EarlyCaptureProof = s12Proof
+                            };
+                        }
+                    }
+                }
+            }
+
+            var signatureWatch = Stopwatch.StartNew();
+            var fullPanelChangeDistance = 0;
+#if SCANNER_201_OBSERVE
+            int? obsChangeDistance = null;
+#endif
             if (!sawPanelChange && previousPanelSignatures is not null && image.IsNewFrame)
             {
                 changeProbeSignatures = CreateSignatures(image, fullPanelProbeRects);
-                var fullPanelChangeDistance = ProbeChangeDistance(previousPanelSignatures, changeProbeSignatures);
+                fullPanelChangeDistance = ProbeChangeDistance(previousPanelSignatures, changeProbeSignatures);
+#if SCANNER_201_OBSERVE
+                obsChangeDistance = fullPanelChangeDistance;
+#endif
                 var strongPanelChange = PanelCaptureGate.LatchStrongChange(
                     panelChangedFromBaseline,
                     fullPanelChangeDistance,
@@ -690,16 +968,95 @@ public sealed partial class ScanController
                 }
             }
 
+            if (!sawPanelChange && !directSelection && previousPanelSignatures is { Length: 12 } weakBaseline
+                && image is BgraCapturedFrame && !postScrollFirstCell && !blankReported
+                && changeProbeSignatures is not null && fullPanelChangeDistance > 0
+                && elapsedMilliseconds >= MinReliablePanelChangeMs)
+            {
+                ObserveSelectionChange(elapsedMilliseconds);
+                if (selectionEvidenceGate.Stable && image.FrameSequence > 0)
+                {
+                    var roiVis = EvaluateVisibleRois(
+                        image,
+                        rois,
+                        roiKeys,
+                        statOffset,
+                        (profile.VisualProbes ?? new VisualProbeOptions()).RowPresence ?? new RowPresenceProbePolicy());
+                    if (roiVis.ValidBoundary && roiVis.Count is 10 or 12
+                        && weakBaseline[roiVis.Count - 1].Text is not null
+                        && (roiVis.Count == 12 || weakBaseline[10].Text is null))
+                    {
+                        byte[]?[] curText = new byte[roiVis.Count][];
+                        for (int i = 2; i < roiVis.Count; i++)
+                            curText[i] = PanelChangeEvidence.Read(image, fullPanelProbeRects[i]);
+                        var gridOk = !expectedSelection.HasValue || SelectedAt(window, profile, expectedSelection.Value,
+                            image.FrameSequence, panelGeneration, runtimeState);
+                        if (weakChangeCandidate is null || weakChangeCandidate.Visible != roiVis.Count
+                            || weakChangeCandidate.Generation != panelGeneration)
+                        {
+                            weakChangeCandidate = new WeakChangeCandidate(curText, roiVis.Count, image.FrameSequence,
+                                panelGeneration, gridOk);
+                        }
+                        else if (image.FrameSequence > weakChangeCandidate.Sequence)
+                        {
+                            var changedFields = 0;
+                            for (int i = 2; i < roiVis.Count; i++)
+                                if (PanelChangeEvidence.ConfirmedChange(weakBaseline[i].Text, weakChangeCandidate.Text[i], curText[i], image, fullPanelProbeRects[i]))
+                                    changedFields++;
+                            if (changedFields >= 1 && weakChangeCandidate.GridSelected && gridOk
+                                && !PanelMovedWithoutEdit(image, fullPanelProbeRects, weakBaseline, changeProbeSignatures))
+                            {
+                                sawPanelChange = true;
+                                panelChangedFromBaseline = true;
+                                changeMilliseconds ??= elapsedMilliseconds;
+                                scanLog.WriteEvent("PANEL_WEAK_CHANGE_CONFIRMED",
+                                    $"distance={fullPanelChangeDistance}, changedFields={changedFields}, fields={roiVis.Count}, firstFrame={weakChangeCandidate.Sequence}, secondFrame={image.FrameSequence}, elapsedMs={elapsedMilliseconds:F1}");
+                            }
+                            else
+                            {
+                                weakChangeCandidate = new WeakChangeCandidate(curText, roiVis.Count, image.FrameSequence,
+                                    panelGeneration, gridOk);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        weakChangeCandidate = null;
+                    }
+                }
+                else
+                {
+                    weakChangeCandidate = null;
+                }
+            }
+            else if (!sawPanelChange && fullPanelChangeDistance == 0)
+            {
+                weakChangeCandidate = null;
+            }
+
             ObserveDelay(elapsedMilliseconds, false);
             if (!sawPanelChange && previousPanelSignatures is not null)
             {
                 ObserveSelectionChange(elapsedMilliseconds);
                 signatureMilliseconds += signatureWatch.Elapsed.TotalMilliseconds;
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeRecordFrame(
+                    obsCell201, frameCount, elapsedMilliseconds, image, window.CaptureGeneration,
+                    isDistinctNewFrame: true, hasPanelSignal: true, sawPanelChange: false,
+                    panelChangeDistance: obsChangeDistance, selectionChanged: selectionChanged,
+                    selectionStable: selectionEvidenceGate.Stable, selectionStableFrames: selectionEvidenceGate.StableFrames,
+                    visibleRoiCount: 0, validRoiBoundary: false, roiInvalidReason: "before_panel_change",
+                    roiCompleteFrames: 0, requiredRoiBoundaryFrames: requiredStableFrames,
+                    textCoreStableFrames: 0, panelStableFrames: 0, acceptGateReason: "waiting_for_panel_change");
+#endif
                 var unchangedMs = window.ActiveMilliseconds - start - cachedUnchangedMilliseconds;
                 // An early border change does not imply a completed detail update.
                 if (unchangedMs >= Math.Max(unchangedFallbackDelay.TotalMilliseconds, DetailGraceMs))
                 {
                     if (weakPanelChange) WriteWeakPanelChangeBlocked("no_detail_change", elapsedMilliseconds);
+#if SCANNER_201_OBSERVE
+                    runtimeState.Observe201?.SafeFailCell(obsCell201, "stale_panel_no_change", window.CaptureGeneration);
+#endif
                     throw new StalePanelException("详情面板未检测到变化，需重新确认。");
                 }
                 frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
@@ -758,7 +1115,7 @@ public sealed partial class ScanController
             }
 
             var visibleWatch = Stopwatch.StartNew();
-            var roiVisibility = EvaluateVisibleRois(
+            var roiVisibility = cachedRoiVisibility ?? EvaluateVisibleRois(
                 image,
                 rois,
                 roiKeys,
@@ -767,8 +1124,15 @@ public sealed partial class ScanController
             var visibleCount = roiVisibility.Count;
             lastVisibleCount = visibleCount;
             lastRoiVisibility = roiVisibility;
-            visibleWatch.Stop();
-            visibleRoiMilliseconds += visibleWatch.Elapsed.TotalMilliseconds;
+            if (cachedRoiVisibility is null)
+            {
+                visibleWatch.Stop();
+                visibleRoiMilliseconds += visibleWatch.Elapsed.TotalMilliseconds;
+            }
+            else
+            {
+                visibleWatch.Stop();
+            }
             if (roiVisibility.ValidBoundary)
             {
                 roiCompleteFrames = lastReadableRoiCount == visibleCount
@@ -785,6 +1149,7 @@ public sealed partial class ScanController
             {
                 roiCompleteFrames = 0;
                 lastReadableRoiCount = -1;
+                weakChangeCandidate = null;
             }
 
             if (visibleCount > 0)
@@ -819,6 +1184,19 @@ public sealed partial class ScanController
                                     ? "before_min_accept"
                                     : "ready";
                 if (acceptGateReason != "ready") similarCandidate = null;
+#if SCANNER_201_OBSERVE
+                runtimeState.Observe201?.SafeRecordFrame(
+                    obsCell201, frameCount, elapsedMilliseconds, image, window.CaptureGeneration,
+                    isDistinctNewFrame: true, hasPanelSignal: true, sawPanelChange: sawPanelChange,
+                    panelChangeDistance: obsChangeDistance, selectionChanged: selectionChanged,
+                    selectionStable: directSelection || selectionEvidenceGate.Stable,
+                    selectionStableFrames: directSelection ? 2 : selectionEvidenceGate.StableFrames,
+                    visibleRoiCount: visibleCount, validRoiBoundary: roiVisibility.ValidBoundary,
+                    roiInvalidReason: roiVisibility.InvalidReason, roiCompleteFrames: roiCompleteFrames,
+                    requiredRoiBoundaryFrames: requiredRoiCompleteFrames,
+                    textCoreStableFrames: textCoreStableProbeFrames, panelStableFrames: stableProbeFrames,
+                    acceptGateReason: acceptGateReason);
+#endif
                 if (roiEnough
                     && panelChangedFromBaseline
                     && elapsedMilliseconds >= changedMinimumAcceptMs
@@ -830,11 +1208,14 @@ public sealed partial class ScanController
                     if (runtimeState.Continuity is { } continuity
                         && !await continuity.StillCurrentAsync(image.FrameSequence, panelGeneration, token, "panel"))
                     {
+                        s12State?.Disable("continuity_lost");
                         previousStableProbeSignatures = previousTextCoreStableProbeSignatures = null;
                         stableProbeFrames = textCoreStableProbeFrames = roiCompleteFrames = 0;
                         lastReadableRoiCount = -1;
                         similarCandidate = null;
                         reviewPending = false;
+                        reviewVisibleCount = null;
+                        weakChangeCandidate = null;
                         if (!directSelection)
                             throw new StalePanelException("位置已恢复，需复访当前驱动盘。");
                         await window.DelayAsync(Math.Max(25, interval), token);
@@ -844,6 +1225,7 @@ public sealed partial class ScanController
                     if (!directSelection && previousPanelSignatures is { Length: > 0 } reference &&
                         PanelMovedWithoutEdit(image, fullPanelProbeRects, reference, acceptedProbeSignatures))
                     {
+                        similarCandidate = null;
                         if (elapsedMilliseconds >= DetailGraceMs)
                             throw new StalePanelException("详情变化仅有位置平移，需独立复访。");
                         acceptGateReason = "waiting_for_panel_after_shift";
@@ -853,6 +1235,19 @@ public sealed partial class ScanController
                     var finalDistanceFromBaseline = previousPanelSignatures is not null
                         ? ProbeChangeDistance(previousPanelSignatures, acceptedProbeSignatures)
                         : int.MaxValue;
+                    if (!directSelection
+                        && previousEarlyBaseline is { WasEarlyCaptured: true } eb
+                        && eb.Generation == panelGeneration
+                        && image is BgraCapturedFrame bgraFinal
+                        && visibleCount is 10 or 12
+                        && rois.Count == PanelEarlyCapture201.RequiredRoiCount)
+                    {
+                        var changedGlyphRois = PanelEarlyCapture201.CountChangedRois(eb.Features, bgraFinal, rois, visibleCount);
+                        if (changedGlyphRois == 0)
+                        {
+                            finalDistanceFromBaseline = 0;
+                        }
+                    }
                     // Save dense text samples only at acceptance, never for animation frames.
                     var canCompare = runtimeState.Positions is not null && image is BgraCapturedFrame && visibleCount is 10 or 12
                         && fullPanelProbeRects.Length == rois.Count && rois.Count == 12;
@@ -868,19 +1263,24 @@ public sealed partial class ScanController
                     var requireWitness = PanelChangeEvidence.NeedsReview(reviewPending,
                         PanelCaptureGate.RequiresNeighborRoundTripForFinalFrame(
                             previousPanelSignatures is not null, false, false, finalDistanceFromBaseline, PanelChangeTolerance));
-                    if (requireWitness && PanelChangeEvidence.CanContinue(reviewPending, similarCandidate?.Visible, visibleCount)
+                    if (requireWitness && PanelChangeEvidence.CanContinue(reviewPending, reviewVisibleCount, visibleCount)
                         && cell is { } address && canCompare && previousPanelSignatures is { Length: 12 } baseline
                         && baseline[visibleCount - 1].Text is not null && (visibleCount == 12 || baseline[10].Text is null)
                         && selectionEvidenceGate.Stable && !postScrollFirstCell && !blankReported && !adaptiveEarlyEvidence && !slowReported
                         && finalDistanceFromBaseline > 0 && pacing.Pace == ScanPace.Normal)
                     {
-                        // Check text and the target border on two distinct ready frames.
+                        // Check text and selection on two distinct ready frames.
                         // A zero-distance pair always retains the neighbour round trip.
+                        var border = DetailCandidate.ReadBorder(window, selectionProbeRect, selectionFrame, panelGeneration);
+                        bool borderMoved = border is { } b && SignatureDistance(beforeSelectionSignature, b) > PanelChangeTolerance;
+                        bool gridSelected = !borderMoved && expectedSelection.HasValue
+                            && SelectedAt(window, profile, expectedSelection.Value, selectionFrame, panelGeneration, runtimeState);
                         var next = new DetailCandidate(acceptedProbeSignatures, visibleCount, finalDistanceFromBaseline,
-                            DetailCandidate.ReadBorder(window, selectionProbeRect, selectionFrame, panelGeneration), selectionFrame);
+                            border, selectionFrame, gridSelected);
                         if (similarCandidate is null)
                         {
                             reviewPending = true;
+                            reviewVisibleCount = visibleCount;
                             similarCandidate = next;
                             frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
                             await window.DelayAsync(interval, token);
@@ -888,10 +1288,18 @@ public sealed partial class ScanController
                         }
                         requireWitness = !similarCandidate.Verify(next, baseline, beforeSelectionSignature,
                             window.CaptureGeneration, pacing.Pace, scanLog, image, fullPanelProbeRects, address);
+                        if (requireWitness && elapsedMilliseconds < DetailGraceMs)
+                        {
+                            similarCandidate = null;
+                            frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
+                            await window.DelayAsync(Math.Max(interval, 20), token);
+                            continue;
+                        }
                     }
                     if (requireWitness)
                     {
-                        if (elapsedMilliseconds < DetailGraceMs && !reviewPending)
+                        if (elapsedMilliseconds < DetailGraceMs
+                            && PanelChangeEvidence.CanContinue(reviewPending, reviewVisibleCount, visibleCount))
                         {
                             frameLoopMilliseconds += frameLoop.Elapsed.TotalMilliseconds;
                             await window.DelayAsync(Math.Max(interval, 25), token);
@@ -933,10 +1341,20 @@ public sealed partial class ScanController
                     var waitMilliseconds = (double)(window.ActiveMilliseconds - start);
                     var targetVerificationKind = onlyDisc ? TargetVerificationKind.SingleDisc
                         : TargetVerificationKind.ChangedText;
+#if SCANNER_201_OBSERVE
+                    runtimeState.Observe201?.SafeRecordInnerSampleAccepted(
+                        obsCell201, waitMilliseconds, visibleCount, finalAcceptReason,
+                        targetVerificationKind.ToString(), panelGeneration, blankReported);
+#endif
+                    var normalEarlyBaseline = image is BgraCapturedFrame bgraAccepted
+                        && rois.Count == PanelEarlyCapture201.RequiredRoiCount
+                        ? PanelEarlyCapture201.ExtractBaseline(bgraAccepted, rois, panelGeneration, wasEarlyCaptured: false)
+                        : null;
                     return new PanelCapture(acceptedImage, visibleCount, waitMilliseconds, usedFallback: false, acceptedProbeSignatures, frameCount, changeMilliseconds, selectionChangeMilliseconds, fullRoiMilliseconds, stableMilliseconds, textCoreStableMilliseconds, stabilityDecision.SourceName, stabilityDecision.Reason, captureMilliseconds, signatureMilliseconds, visibleRoiMilliseconds, frameLoopMilliseconds, frameToBitmapMilliseconds, bitmapCreatedCount, changedMinimumAcceptMs, requiredStableFrames, panelTiming.SampleCount, panelTiming.Reason, finalAcceptReason, panelTiming.EffectivePanelAcceptMode, panelTiming.EffectivePostScrollPanelAcceptMode, panelTiming.PanelFloorMode, panelTiming.PanelMinAcceptFloorMs, panelTiming.SameRowPanelFloorMs, panelTiming.PostScrollPanelFloorMs, panelFloorReason, CalculateFloorWaitLimitedMilliseconds(changedMinimumAcceptMs, changeMilliseconds, fullRoiMilliseconds, stableMilliseconds), waitMilliseconds - changedMinimumAcceptMs, roiCompleteFrames, selectedStableFrames, directSelection ? 2 : selectionEvidenceGate.StableFrames, targetVerificationKind, acceptGateReason)
                     {
                         Generation = panelGeneration, InitialWaitMs = initialWaitMs, SharedReads = sharedReads, SawBlank = blankReported, SlowReported = slowReported,
-                        AcquireMs = Math.Max(0, window.AcquireMilliseconds - initialAcquire)
+                        AcquireMs = Math.Max(0, window.AcquireMilliseconds - initialAcquire),
+                        EarlyBaseline = normalEarlyBaseline
                     };
                 }
 
@@ -966,6 +1384,9 @@ public sealed partial class ScanController
         scanLog.WriteEvent(
             "PANEL_CAPTURE_TIMEOUT",
             $"visibleRois={timeoutException.VisibleRois}/{timeoutException.TotalRois}, firstMissingRoi={timeoutException.FirstMissingRoi ?? "none"}, referenceLuma={FormatOptionalInt(timeoutException.ReferenceLuma)}, candidateLuma={FormatOptionalInt(timeoutException.CandidateLuma)}, lumaDelta={FormatOptionalInt(timeoutException.LumaDelta)}, allowedLumaDelta={FormatOptionalInt(timeoutException.AllowedLumaDelta)}, edgeDensityPermille={FormatOptionalInt(timeoutException.EdgeDensityPermille)}, minimumEdgeDensityPermille={FormatOptionalInt(timeoutException.MinimumEdgeDensityPermille)}, acceptGateReason={timeoutException.AcceptGateReason}, sawPanelChange={timeoutException.SawPanelChange}, selectionChanged={timeoutException.SelectionChanged}, stableFrames={timeoutException.StableFrames}/{timeoutException.RequiredStableFrames}, frameCount={timeoutException.FrameCount}, captureMode={window.ActiveCaptureMode}");
+#if SCANNER_201_OBSERVE
+        runtimeState.Observe201?.SafeFailCell(obsCell201, $"timeout:{timeoutException.AcceptGateReason}", window.CaptureGeneration);
+#endif
         throw timeoutException;
     }
 
@@ -1179,6 +1600,8 @@ public sealed partial class ScanController
         private bool _imageTaken;
 
         internal int Generation { get; init; }
+        internal S12EarlyBaseline? EarlyBaseline { get; init; }
+        internal S12EarlyCaptureProof? EarlyCaptureProof { get; init; }
         public double InitialWaitMs { get; init; }
         public double AcquireMs { get; init; }
         public int SharedReads { get; init; }

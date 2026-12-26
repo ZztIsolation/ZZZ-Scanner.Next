@@ -170,12 +170,15 @@ function Test-Record($Scenario,$Defect='valid',$Reject='',$Excluded='') {
     Write-Output "PASS $Scenario $Defect"
 }
 Write-Output "Synthetic evidence: $root"
-if ($producer -cne '1.0.54') { throw "Unexpected formal producer stamp: $producer" }
-foreach ($stamp in '1.0.54','1.0.54-rc3.2-d','1.0.54-rc3.2-e1','1.0.54-rc4','1.0.54-rc4.1-a2','1.0.54-rc5') {
+if ($producer -cnotin @('1.0.54', '2.0.1-m3', '2.0.1-s22', '2.0.1-s12')) { throw "Unexpected formal producer stamp: $producer" }
+Write-Output "Evidence producer stamp: $producer"
+foreach ($stamp in '1.0.54','1.0.54-rc3.2-d','1.0.54-rc3.2-e1','1.0.54-rc4','1.0.54-rc4.1-a2','1.0.54-rc5','2.0.1-m3','2.0.1-s22','2.0.1-s12') {
     $rules=Get-RcEvidenceVersion @(" EVENT #1 SCAN_PROCESS: candidate=$stamp")
     if (!$rules.Viewport -or !$rules.Returns -or !$rules.LevelPosition -or !$rules.Coverage) { throw "Lost rules for $stamp" }
+    if (($stamp -in @('2.0.1-s22', '2.0.1-s12')) -ne $rules.VerifiedTwoRow) { throw "Unexpected VerifiedTwoRow flag for $stamp" }
+    if (($stamp -eq '2.0.1-s12') -ne $rules.EarlyPanel) { throw "Unexpected EarlyPanel flag for $stamp" }
 }
-foreach ($bad in '1.0.54!','1.0.54-','1.0.54-final','1.0.54.0','1.0.54-rc99','1.0.55') {
+foreach ($bad in '1.0.54!','1.0.54-','1.0.54-final','1.0.54.0','1.0.54-rc99','1.0.55','2.0.1-s04-observe','2.0.1-m3!','2.0.1-s22!','2.0.1-s12!','2.0.1-unknown','2.0.1') {
     $rejected = $false
     try { $null = Get-RcEvidenceVersion @(" EVENT #1 SCAN_PROCESS: candidate=$bad") }
     catch { if ($_.Exception.Message -match '无法识别候选版本') { $rejected = $true } else { throw } }

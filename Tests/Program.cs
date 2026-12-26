@@ -47,6 +47,63 @@ internal static partial class Program
             try { await PanelReplay.Run(root, true); return 0; }
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
+        if (args is ["--s11-panel-eval", var manifestPath, var outDir])
+        {
+            try { return S11PanelEval201.Run(manifestPath, outDir); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--s11-r2", var r2ManifestPath, var r2OutputDirectory])
+        {
+            try { return S11PanelEval201.RunR2(r2ManifestPath, r2OutputDirectory); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--s11-r2-live", var r2ObservationPath, var r2ExpectedExportPath, var r2LiveOutputDirectory])
+        {
+            try { return S11PanelEval201.RunR2PixelTrace(r2ObservationPath, r2ExpectedExportPath, r2LiveOutputDirectory); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args.Length > 0 && (args[0] is "--s12-layered-eval-201" or "--s12-live-replay-201"))
+        {
+            if (args[0] == "--s12-layered-eval-201" && args.Length != 3)
+            {
+                Console.Error.WriteLine("Usage: --s12-layered-eval-201 <manifestPath> <outputDir>");
+                return 2;
+            }
+            if (args[0] == "--s12-live-replay-201" && args.Length is < 4 or > 5)
+            {
+                Console.Error.WriteLine("Usage: --s12-live-replay-201 <observationPath> <expectedExportPath> <outputDir> [historicalManifestPath]");
+                return 2;
+            }
+            try
+            {
+                if (args[0] == "--s12-layered-eval-201")
+                    return S11PanelEval201.RunS12LayeredEval(args[1], args[2]);
+                return S11PanelEval201.RunS12LiveReplay(args[1], args[2], args[3], args.Length == 5 ? args[4] : null);
+            }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args.Length > 0 && args[0] == "--s12-holdout-replay-201")
+        {
+            if (args.Length != 4)
+            {
+                Console.Error.WriteLine("Usage: --s12-holdout-replay-201 <observationPath> <expectedExportPath> <outputDir>");
+                return 2;
+            }
+            try { return S11PanelEval201.RunS12HoldoutReplay(args[1], args[2], args[3]); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+#if SCANNER_201_OBSERVE
+        if (args is ["--s04-observe-201", var rc1Root, var outJson])
+        {
+            try { return await S04Observe201.RunAsync(rc1Root, outJson); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--s21-nav-observe-201", var s21OutJson])
+        {
+            try { return await S21RunStandaloneAsync(s21OutJson); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+#endif
 
         var tests = new List<(string Name, Func<Task> Run)>
         {
@@ -149,11 +206,19 @@ internal static partial class Program
         tests.AddRange(Rc21Tests());
         tests.AddRange(Rc22Tests());
         tests.AddRange(Rc3Tests());
+        tests.AddRange(S2OfflineEvidenceTests());
+        tests.AddRange(S22TwoRowTests201());
+#if SCANNER_201_OBSERVE
+        tests.AddRange(S21NavObserve201Tests());
+#endif
         tests.AddRange(Rc31Tests());
         tests.AddRange(Rc32ATests());
         tests.AddRange(Rc32CTests());
         tests.AddRange(Rc32DTests());
         tests.AddRange(Rc32ETests());
+        tests.AddRange(M3FastWinTests201());
+        tests.AddRange(S12ProductionTests201());
+        tests.Add(("S12 layered synthetic 10-ROI gate and prefix independence", S11PanelEval201.S12LayeredSyntheticRegressionTests));
         var currentPackage = Environment.GetEnvironmentVariable("ZZZ_SCANNER_TEST_PACKAGE");
         var currentRuntime = Environment.GetEnvironmentVariable("ZZZ_SCANNER_TEST_RUNTIME");
         if (!string.IsNullOrWhiteSpace(currentPackage) && !string.IsNullOrWhiteSpace(currentRuntime))

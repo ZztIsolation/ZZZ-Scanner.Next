@@ -80,6 +80,14 @@ public sealed partial class ScanController
     {
         using var inputReservation = ReserveInput();
         var requestedFastMode = options.FastMode;
+#if SCANNER_201_OBSERVE
+        var requestedMinFloorMs201 = options.PanelMinAcceptFloorMs;
+        var requestedSameRowFloorMs201 = options.SameRowPanelMinAcceptFloorMs;
+        var requestedPostScrollFloorMs201 = options.PostScrollPanelMinAcceptFloorMs;
+        var requestedPanelAccept201 = options.PanelAcceptMode.ToString();
+        var requestedPanelFloor201 = options.PanelFloorMode.ToString();
+        var requestedCapture201 = options.CaptureMode.ToString().ToLowerInvariant();
+#endif
         ScanModeDefaults.ApplyFastSafety(options);
         var fastModeActive = false;
         var fastModeMessage = "";
@@ -153,6 +161,23 @@ public sealed partial class ScanController
         }
         var duplicateGuard = new DuplicateGuard(Math.Max(1, profile.DuplicateRowThreshold));
         var runtimeState = CreateRuntime(options, profile, queueCapacity);
+#if SCANNER_201_OBSERVE
+        runtimeState.Observe201 = PanelObservation201Sink.TryCreateFromEnvironment(
+            requestedMinFloorMs201,
+            runtimeState.PanelMinAcceptFloorMs,
+            requestedSameRowFloorMs201,
+            runtimeState.SameRowPanelMinAcceptFloorMs,
+            requestedPostScrollFloorMs201,
+            runtimeState.PostScrollPanelMinAcceptFloorMs,
+            requestedPanelAccept201,
+            runtimeState.PanelAcceptMode.ToString(),
+            requestedPanelFloor201,
+            runtimeState.PanelFloorMode.ToString(),
+            requestedFastMode,
+            fastModeActive,
+            requestedCapture201);
+        runtimeState.NavObserve201 = NavigationObservation201Sink.TryCreateFromEnvironment();
+#endif
         var adaptiveTimingActive = runtimeState.AdaptiveTimingActive;
         runtimeState.Anchor = ResolveSelectionAnchor(options, profile, scanLog);
         if (rowAdvanceMode != RowAdvanceMode.WheelVerified && runtimeState.Anchor.Enabled)
@@ -164,7 +189,11 @@ public sealed partial class ScanController
             scanLog.WriteEvent("ROW_ADVANCE_MODE_OVERRIDDEN", "from=NativeEdgeClick, to=WheelVerified, reason=game_behavior_changed");
         if (rowAdvanceMode == RowAdvanceMode.NativeEdgeClick)
             scanLog.WriteEvent("EDGE_CLICK_GAME_BEHAVIOR_WARNING", "reason=last_row_click_no_longer_scrolls_since_2026_11");
-        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=1.0.54");
+#if SCANNER_201_OBSERVE
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1-s04-observe");
+#else
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1-s12");
+#endif
         scanLog.Write($"SelectionAnchorMode={runtimeState.Anchor.Mode}, SelectionAnchorSource={runtimeState.Anchor.Source}");
 
         scanLog.Write($"AppVersion={AppInfo.Version}, AssemblyVersion={AppInfo.AssemblyVersion}, FileVersion={AppInfo.FileVersion}, ExecutablePath={AppInfo.ExecutablePath}, ExecutableLastWriteTime={AppInfo.ExecutableLastWriteTime?.ToString("O") ?? "unknown"}, RuntimeDirectory={AppInfo.BaseDirectory}");
@@ -554,6 +583,30 @@ public sealed partial class ScanController
         {
             scanLog.WriteEvent("SUMMARY_WRITE_FAILED", $"error={error.GetType().Name}");
         }
+#if SCANNER_201_OBSERVE
+        runtimeState.Observe201?.SafeExportToDirectory(
+            outputDir,
+            outcome.Status,
+            terminationCode,
+            partial,
+            counters.Visited,
+            counters.Queued,
+            counters.Completed,
+            counters.Failed,
+            counters.Filtered,
+            sessionClock.ElapsedMilliseconds);
+        runtimeState.NavObserve201?.ExportToDirectory(
+            outputDir,
+            outcome.Status,
+            terminationCode,
+            partial,
+            counters.Visited,
+            counters.Queued,
+            counters.Completed,
+            counters.Failed,
+            counters.Filtered,
+            sessionClock.ElapsedMilliseconds);
+#endif
         var terminalSnapshot = new ScanTerminalSnapshot(
             outputDir,
             exportFile,
@@ -1040,40 +1093,63 @@ public sealed partial class ScanController
             }
         }
 
-        // A deep inventory may take hundreds of wheel inputs. Require the same
-        // physical thumb twice before attempting a single coarse drag. The normal
-        // reset and anchor verification still decide whether we reached the top.
+        // Bounded track clicks above the thumb replace coarse thumb drags for deep
+        // inventories; the coordinator and anchor verification still confirm the top.
         if (verifyAnchorStart && (!inventoryCount.HasValue || inventoryCount > profile.VisibleRows * profile.VisibleColumns))
         {
-            var first = CaptureScrollbarThumbProbe(window, profile);
-            var generation = window.CaptureGeneration;
-            if (first.Found && first.StartY > scrollTop.Y + (scrollBottom.Y - scrollTop.Y) / 3)
+            var trackGeneration = window.CaptureGeneration;
+            var stalledTrackClicks = 0;
+            for (int click = 0; click < ScrollbarTrackResetPolicy.MaxTrackClicks; click++)
             {
-                await Task.Delay(80, token);
-                var thumb = CaptureScrollbarThumbProbe(window, profile);
-                if (generation == window.CaptureGeneration && thumb.Found && Math.Abs(first.CenterX - thumb.CenterX) <= 1
-                    && ScrollRecovery.CanDrag(thumb.StartY, thumb.EndY, scrollTop.Y, scrollBottom.Y, first.StartY, first.EndY))
-                {
-                    var target = ScrollbarTopResetPlanner.GetTopCenterY(scrollTop.Y, scrollBottom.Y, thumb.StartY, thumb.EndY);
-                    window.LeftDrag(new Point(thumb.CenterX, thumb.CenterY), new Point(thumb.CenterX, target), 280, pickupMs: 70);
-                    await Task.Delay(250, token);
-                    var after = CaptureScrollbarThumbProbe(window, profile);
-                    scanLog.WriteEvent("RESET_TOP_COARSE_DRAG", $"before={thumb.StartY}, after={after.StartY}, moved={after.Found && after.StartY < thumb.StartY}");
-                    if (after.Found && after.StartY >= thumb.StartY && generation == window.CaptureGeneration)
-                    {
-                        await Task.Delay(100, token);
-                        var check = CaptureScrollbarThumbProbe(window, profile);
-                        if (check.Found && generation == window.CaptureGeneration && Math.Abs(check.CenterX - thumb.CenterX) <= 1
-                            && ScrollRecovery.CanDrag(check.StartY, check.EndY, scrollTop.Y, scrollBottom.Y, thumb.StartY, thumb.EndY))
-                        {
-                            // Some clients ignore the first grab. Click the track above the thumb once.
-                            window.LeftClick(scrollTop, durationMs: 65);
-                            await Task.Delay(300, token);
-                            after = CaptureScrollbarThumbProbe(window, profile);
-                            scanLog.WriteEvent("RESET_TOP_TRACK_FALLBACK", $"before={check.StartY}, after={after.StartY}, found={after.Found}");
-                        }
-                    }
-                }
+                token.ThrowIfCancellationRequested();
+                var before = CaptureScrollbarThumbProbe(window, profile);
+                if (trackGeneration != window.CaptureGeneration || !before.Found
+                    || before.StartY <= scrollTop.Y + 1
+                    || ScrollbarTrackResetPolicy.NeedsNearTopWheel(before.Found, before.StartY, scrollTop.Y))
+                    break;
+                if (!ScrollbarTrackResetPolicy.CanClickTrackAboveThumb(
+                        before.Found, before.StartY, before.EndY, scrollTop.Y, scrollBottom.Y))
+                    break;
+                window.LeftClick(scrollTop, durationMs: ScrollbarTrackResetPolicy.TrackClickDurationMs);
+                await Task.Delay(ScrollbarTrackResetPolicy.TrackClickSettleMs, token);
+                var after = CaptureScrollbarThumbProbe(window, profile);
+                var trackProgress = ScrollbarTrackResetPolicy.EvaluateTrackClickProgress(
+                    before.StartY, after.Found, after.StartY, trackGeneration == window.CaptureGeneration,
+                    scrollTop.Y, ref stalledTrackClicks);
+                scanLog.WriteEvent(
+                    "RESET_TOP_TRACK_CLICK",
+                    $"click={click + 1}/{ScrollbarTrackResetPolicy.MaxTrackClicks}, before={before.StartY}, after={(after.Found ? after.StartY.ToString() : "none")}, progress={trackProgress}, stalled={stalledTrackClicks}, sameGeneration={trackGeneration == window.CaptureGeneration}");
+                if (trackProgress is ScrollbarTrackClickProgress.Abort or ScrollbarTrackClickProgress.Stalled
+                    or ScrollbarTrackClickProgress.ReachedNearTop)
+                    break;
+            }
+
+            window.MoveCursor(wheelPoint);
+            var nearTopInitial = CaptureScrollbarThumbProbe(window, profile);
+            var lastNearTopStart = nearTopInitial.Found ? nearTopInitial.StartY : -1;
+            for (int tick = 1; tick <= ScrollbarTrackResetPolicy.MaxNearTopWheelTicks; tick++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (trackGeneration != window.CaptureGeneration) break;
+                var beforeWheel = tick == 1 ? nearTopInitial : CaptureScrollbarThumbProbe(window, profile);
+                if (trackGeneration != window.CaptureGeneration) break;
+                if (!ScrollbarTrackResetPolicy.NeedsNearTopWheel(beforeWheel.Found, beforeWheel.StartY, scrollTop.Y))
+                    break;
+                window.MouseWheel(120);
+                await Task.Delay(ScrollbarTrackResetPolicy.NearTopWheelDelayMs, token);
+                if (tick % ScrollbarTrackResetPolicy.NearTopCheckStride != 0
+                    && tick < ScrollbarTrackResetPolicy.MaxNearTopWheelTicks)
+                    continue;
+                var afterWheel = CaptureScrollbarThumbProbe(window, profile);
+                if (trackGeneration != window.CaptureGeneration || !afterWheel.Found
+                    || afterWheel.StartY > beforeWheel.StartY
+                    || (lastNearTopStart >= 0 && afterWheel.StartY >= lastNearTopStart))
+                    break;
+                lastNearTopStart = afterWheel.StartY;
+                scanLog.WriteEvent(
+                    "RESET_TOP_NEAR_TOP_WHEEL",
+                    $"tick={tick}/{ScrollbarTrackResetPolicy.MaxNearTopWheelTicks}, before={beforeWheel.StartY}, after={afterWheel.StartY}, delayMs={ScrollbarTrackResetPolicy.NearTopWheelDelayMs}");
+                if (afterWheel.StartY <= scrollTop.Y + 1) break;
             }
         }
         ScrollTopResetResult result = default;
@@ -1112,18 +1188,30 @@ public sealed partial class ScanController
                 () => window.MouseWheel(120),
                 () =>
                 {
+                    var cbGen = window.CaptureGeneration;
                     var thumb = CaptureScrollbarThumbProbe(window, profile);
-                    if (thumb.Found)
+                    if (window.CaptureGeneration != cbGen)
                     {
-                        var targetCenterY = ScrollbarTopResetPlanner.GetTopCenterY(
-                            scrollTop.Y,
-                            scrollBottom.Y,
-                            thumb.StartY,
-                            thumb.EndY);
-                        var start = new Point(thumb.CenterX, thumb.CenterY);
-                        var end = new Point(thumb.CenterX, targetCenterY);
-                        fallbackResetAction = $"thumb_drag, start={start}, end={end}, thumb={thumb.StartY}-{thumb.EndY}";
-                        window.LeftDrag(start, end, durationMs: 160);
+                        fallbackResetAction = "aborted_generation_changed";
+                        return;
+                    }
+                    if (ScrollbarTrackResetPolicy.CanClickTrackAboveThumb(
+                            thumb.Found, thumb.StartY, thumb.EndY, scrollTop.Y, scrollBottom.Y))
+                    {
+                        fallbackResetAction = $"track_click, thumb={thumb.StartY}-{thumb.EndY}";
+                        window.LeftClick(scrollTop, durationMs: ScrollbarTrackResetPolicy.TrackClickDurationMs);
+                    }
+                    else if (thumb.Found)
+                    {
+                        fallbackResetAction = "near_top_slow_wheel";
+                        window.MoveCursor(wheelPoint);
+                        for (int tick = 0; tick < 2; tick++)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (window.CaptureGeneration != cbGen) break;
+                            window.MouseWheel(120);
+                            if (tick == 0) Thread.Sleep(ScrollbarTrackResetPolicy.NearTopWheelDelayMs);
+                        }
                     }
                     else
                     {
@@ -1584,6 +1672,13 @@ public sealed partial class ScanController
                 return;
             }
 
+#if SCANNER_201_OBSERVE
+            var navObserver201 = runtimeState.NavObserve201;
+            HashSet<int>? navScannedBefore201 = navObserver201 is not null ? new HashSet<int>(scannedLogicalRows) : null;
+            var navHandoffMs201 = 0.0;
+            var navHandoffAttempts201 = 0;
+            var navCommitted201 = false;
+#endif
             var scroll = await ScrollVerifiedRowAsync(
                 window,
                 profile,
@@ -1598,7 +1693,15 @@ public sealed partial class ScanController
                 options.ScrollTickDelayOverrideMs,
                 token,
                 runtimeState.Anchor, observeEnd: unknown, extraSettleMs: runtimeState.Pacing.ChangeGraceMs,
-                continuity: runtimeState.Continuity);
+                continuity: runtimeState.Continuity, pace: runtimeState.Pacing.Pace
+#if SCANNER_201_OBSERVE
+                , navObserve201: navObserver201, navIteration: iteration
+#endif
+                );
+#if SCANNER_201_OBSERVE
+            try
+            {
+#endif
             if (scroll.AfterRows is { } released)
             {
                 if (runtimeState.Continuity is { } next)
@@ -1611,8 +1714,31 @@ public sealed partial class ScanController
                     else next.Remember(visibleTopLogicalRow + scroll.RowsAdvanced, released, scroll.Thumb);
                 }
                 else window.SetResumeCheck(() => SameViewport(released, CaptureRowSignatures(window, rowSignatureRects)));
+#if SCANNER_201_OBSERVE
+                if (navObserver201 is not null)
+                {
+                    var navHandoffWatch201 = Stopwatch.StartNew();
+                    var navHandoff201 = new ViewportHandoff(released, scroll.ExpectedSelection);
+                    try
+                    {
+                        settledRows = await WaitForListStableAsync(window, profile, listGridRect, scanLog, token, rowSignatureRects, navHandoff201);
+                    }
+                    finally
+                    {
+                        navHandoffWatch201.Stop();
+                        navHandoffMs201 += navHandoffWatch201.Elapsed.TotalMilliseconds;
+                        navHandoffAttempts201 += navHandoff201.Attempts;
+                    }
+                }
+                else
+                {
+                    settledRows = await ConfirmHandoffAsync(window, profile, listGridRect, rowSignatureRects,
+                        released, scroll.ExpectedSelection, scanLog, token);
+                }
+#else
                 settledRows = await ConfirmHandoffAsync(window, profile, listGridRect, rowSignatureRects,
                     released, scroll.ExpectedSelection, scanLog, token);
+#endif
             }
             if (scroll.Proof == RowShiftProof.Bottom)
             {
@@ -1674,9 +1800,29 @@ public sealed partial class ScanController
                 throw NavigationFailure("无法确认滚动后所有待扫描行仍在画面内。", scroll.DiagnosticDetails);
 
             visibleTopLogicalRow = Math.Min(maxVisibleTop, visibleTopLogicalRow + rowsAdvanced);
+#if SCANNER_201_OBSERVE
+            navCommitted201 = true;
+#endif
             lastScrollChangedViewport = true;
             scanLog.WriteEvent("OVERLAP_SCROLL_ACCEPTED", $"iteration={iteration}, fromTop={beforeTop}, toTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, decision={signatureEvidence.Decision}, signatureBestRows={signatureEvidence.BestRows}, signatureBestScore={signatureEvidence.BestScore}, signatureSecondScore={signatureEvidence.SecondScore}, signatureMargin={signatureEvidence.Margin}, reason={signatureEvidence.Reason}, scannedThisViewport={scannedThisViewport}, scannedRows={scannedLogicalRows.Count}/{totalRows}");
             runtimeState.ProfileHealth.ObserveOverlap(false, scanLog.Write);
+#if SCANNER_201_OBSERVE
+            }
+            finally
+            {
+                navObserver201?.RecordHandoffAndCommit(
+                    navObserver201.LastBegunScroll,
+                    scroll.Success,
+                    scroll.RowsAdvanced,
+                    scroll.Proof.ToString(),
+                    navHandoffAttempts201,
+                    navHandoffMs201,
+                    visibleTopLogicalRow,
+                    navScannedBefore201 ?? scannedLogicalRows,
+                    scannedLogicalRows,
+                    navCommitted201);
+            }
+#endif
         }
 
         if (scannedLogicalRows.Count < totalRows)
@@ -2951,6 +3097,33 @@ public sealed partial class ScanController
         return CreateSignatures(image, probeRects);
     }
 
+    internal static (ImageSignature[] Signatures, S12EarlyBaseline? EarlyBaseline) CaptureCurrentPanelBaseline(
+        IPanelWindow window,
+        Rectangle panelRect,
+        Rectangle panelChangeProbeRect,
+        IReadOnlyList<CvRect> rois)
+    {
+        var generation = window.CaptureGeneration;
+        var probeScreenRect = PanelProbeScreenRect(panelRect, panelChangeProbeRect);
+        var captureRect = rois.Count == PanelEarlyCapture201.RequiredRoiCount
+            ? panelRect
+            : probeScreenRect;
+        using var image = window.CaptureFrame(captureRect);
+        var probeRects = captureRect == panelRect
+            ? TranslateProbeRectsToPanel(
+                BuildPanelChangeProbeRectsForProbe(probeScreenRect, panelRect, rois),
+                probeScreenRect, panelRect)
+            : BuildPanelChangeProbeRectsForProbe(probeScreenRect, panelRect, rois);
+        var signatures = CreateSignatures(image, probeRects);
+        var earlyBaseline = image is BgraCapturedFrame bgra
+            && captureRect == panelRect
+            && rois.Count == PanelEarlyCapture201.RequiredRoiCount
+            && generation == window.CaptureGeneration
+            ? PanelEarlyCapture201.ExtractBaseline(bgra, rois, generation, wasEarlyCaptured: false)
+            : null;
+        return (signatures, earlyBaseline);
+    }
+
     private static ImageSignature CaptureSignature(GameWindow window, Rectangle rect)
     {
         using var image = window.CaptureFrame(rect);
@@ -3787,6 +3960,10 @@ public sealed partial class ScanController
         public int QualityReads { get; set; }
         public TimeSpan GridTime;
         public TimeSpan QualityTime { get; set; }
+#if SCANNER_201_OBSERVE
+        public PanelObservation201Sink? Observe201 { get; set; }
+        public NavigationObservation201Sink? NavObserve201 { get; set; }
+#endif
     }
 
     private static bool NeedsNormalizedOcrRetry(IReadOnlyList<OcrResult> ocr)

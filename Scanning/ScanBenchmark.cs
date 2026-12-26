@@ -404,6 +404,9 @@ public static partial class ScanBenchmark
                     || x.Detail.Contains("rowsAdvanced=0", StringComparison.OrdinalIgnoreCase))),
             NonUnitRowScrollDoneCount = events.Count(x => x.Kind == "ROW_SCROLL_DONE"
                 && (!TryReadEventInt(x, "rowsAdvanced", out var rowsAdvanced) || rowsAdvanced != 1)),
+            VerifiedTwoRowScrollCount = CountVerifiedTwoRowScrolls(events),
+            EarlyPanelCaptureCount = events.Count(x => x.Kind == "PANEL_EARLY_CAPTURE_CONFIRMED"),
+            EarlyPanelDirectSwapCount = events.Count(x => x.Kind == "PANEL_EARLY_CAPTURE_CONFIRMED" && HasExactEventField(x, "mode", "direct_swap")),
             PanelTargetEvidenceCount = events.Count(x => x.Kind == "PANEL_TARGET_EVIDENCE"),
             PanelNeighborRoundTripCount = events.Count(x => x.Kind == "PANEL_RETURN_CONFIRMED" || x.Kind == "PANEL_NEIGHBOR_ROUNDTRIP"
                 && x.Detail.Contains("phase=target_ready", StringComparison.OrdinalIgnoreCase)),
@@ -504,6 +507,7 @@ public static partial class ScanBenchmark
             && string.Equals(report.Traversal, "overlap-signature-page", StringComparison.OrdinalIgnoreCase);
         var processes = events.Where(e => e.Kind == "SCAN_PROCESS").ToArray();
         var levelOfProof = processes.Length == 1 ? ReadEvidenceLevel(processes[0].Detail) : EvidenceLevel.Unknown;
+        report.EvidenceLevel = levelOfProof;
         var modern = levelOfProof >= EvidenceLevel.Coverage;
         if (modern)
             report.PositionEvidenceValid = ValidTraversal(lines, events, traversal, report.AnchorVerify);
@@ -511,11 +515,12 @@ public static partial class ScanBenchmark
         {
             report.PositionEvidenceValid &= ValidatePrefix(events, positions, report.LastCompleted ?? -1,
                 levelOfProof >= EvidenceLevel.Details, levelOfProof >= EvidenceLevel.Returns,
-                report.TerminationCode == "non_level_15_stop" && levelOfProof >= EvidenceLevel.LevelPosition);
+                report.TerminationCode == "non_level_15_stop" && levelOfProof >= EvidenceLevel.LevelPosition,
+                levelOfProof >= EvidenceLevel.EarlyPanel);
         }
         // 1.0.53 already logged positions but did not require a candidate stamp.
         if (processes.Length > 0 || File.Exists(Path.Combine(scanDirectory, "scan-summary.json"))
-            || events.Any(e => e.Kind is "INVENTORY_END_OBSERVED" or "PANEL_DETAIL_CHECK" or "LEVEL_STOP_CONFIRMED"))
+            || events.Any(e => e.Kind is "INVENTORY_END_OBSERVED" or "PANEL_DETAIL_CHECK" or "LEVEL_STOP_CONFIRMED" or "PANEL_EARLY_CAPTURE_CONFIRMED"))
             report.PositionEvidenceValid &= levelOfProof != EvidenceLevel.Unknown;
         report.HasTerminal &= events.Count(e => e.Kind == "SCAN_TERMINAL") == 1;
         var expectedFile = report.Partial == true ? "export.partial.json" : "export.json";
@@ -1630,6 +1635,9 @@ public static partial class ScanBenchmark
         Write(prefix, "row_scroll_partial_move_continue_count", report.RowScrollPartialMoveContinueCount);
         Write(prefix, "row_scroll_false_advance_count", report.RowScrollFalseAdvanceCount);
         Write(prefix, "row_scroll_non_unit_done_count", report.NonUnitRowScrollDoneCount);
+        Write(prefix, "verified_two_row_scroll_count", report.VerifiedTwoRowScrollCount);
+        Write(prefix, "early_panel_capture_count", report.EarlyPanelCaptureCount);
+        Write(prefix, "early_panel_direct_swap_count", report.EarlyPanelDirectSwapCount);
         Write(prefix, "panel_target_evidence_count", report.PanelTargetEvidenceCount);
         Write(prefix, "panel_neighbor_roundtrip_count", report.PanelNeighborRoundTripCount);
         Write(prefix, "target_verification_event_count", report.TargetVerificationEventCount);
@@ -1812,11 +1820,7 @@ public static partial class ScanBenchmark
         Write("acceptance", "overlap_no_missing_rows", !report.FullScanExpected || validNonLevel15Stop ? "skip" : report.OverlapMissingLogicalRowsCount == 0 ? "pass" : "fail");
         Write("acceptance", "task_complete", report.TaskComplete ? "pass" : "fail");
         Write("acceptance", "full_scan_complete", !report.FullScanExpected || validNonLevel15Stop ? "skip" : report.FullScanComplete ? "pass" : "fail");
-        Write("acceptance", "strict_one_way_scroll", report.RowScrollOvershotCount == 0
-            && report.RowScrollRecoveryAcceptedCount == 0
-            && report.RowScrollStrictStopCount == 0
-            && report.NonUnitRowScrollDoneCount == 0
-            && report.OverlapConfirmedTwoRowAcceptCount == 0
+        Write("acceptance", "strict_one_way_scroll", IsStrictScrollPass(report)
                 ? "pass"
                 : "fail");
         Write("acceptance", "scroll_overshot_recovered", report.RowScrollRecoveryFailCount == 0 && report.RowScrollOvershotCount <= report.RowScrollRecoveryAcceptedCount ? "pass" : "risk");
@@ -1972,6 +1976,106 @@ public static partial class ScanBenchmark
         return sorted[index];
     }
 
+    private static bool HasExactEventField(ScanEvent e, string key, string value) =>
+        Regex.IsMatch(e.Detail, $@"(?:^|,\s*){Regex.Escape(key)}={Regex.Escape(value)}(?:,|$)", RegexOptions.CultureInvariant);
+
+    private static int CountVerifiedTwoRowScrolls(IReadOnlyList<ScanEvent> events)
+    {
+        var count = 0;
+        var stage = 0; // 0=idle, 1=decided, 2=done, 3=covered
+        var expectedFrom = -1;
+        foreach (var e in events)
+        {
+            switch (e.Kind)
+            {
+                case "ROW_SCROLL_START":
+                case "ROW_SCROLL_TICK":
+                case "WHEEL_ANCHOR_FALLBACK":
+                case "WHEEL_ANCHOR_BOTTOM_CONFIRMED":
+                    stage = 0;
+                    break;
+                case "WHEEL_ANCHOR_DECISION":
+                    if (TryReadEventInt(e, "fromTop", out var decFrom)
+                        && TryReadEventInt(e, "rowsAdvanced", out var decRows) && decRows == 2
+                        && HasExactEventField(e, "source", "anchor")
+                        && HasExactEventField(e, "reason", "verified_two_row_recovery"))
+                    {
+                        stage = 1;
+                        expectedFrom = decFrom;
+                    }
+                    else
+                    {
+                        stage = 0;
+                    }
+                    break;
+                case "ROW_SCROLL_DONE":
+                    if (stage == 1
+                        && TryReadEventInt(e, "fromTop", out var doneFrom) && doneFrom == expectedFrom
+                        && TryReadEventInt(e, "rowsAdvanced", out var doneRows) && doneRows == 2
+                        && HasExactEventField(e, "reason", "verified_two_row_recovery"))
+                    {
+                        stage = 2;
+                    }
+                    else
+                    {
+                        stage = 0;
+                    }
+                    break;
+                case "OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED":
+                    if (stage == 2
+                        && TryReadEventInt(e, "fromTop", out var covFrom) && covFrom == expectedFrom
+                        && TryReadEventInt(e, "coveredThrough", out var coveredThrough) && coveredThrough == expectedFrom + 2)
+                    {
+                        stage = 3;
+                    }
+                    else
+                    {
+                        stage = 0;
+                    }
+                    break;
+                case "OVERLAP_SCROLL_ACCEPTED":
+                    if (stage == 3
+                        && TryReadEventInt(e, "fromTop", out var accFrom) && accFrom == expectedFrom
+                        && TryReadEventInt(e, "toTop", out var accTo) && accTo == expectedFrom + 2
+                        && TryReadEventInt(e, "rowsAdvanced", out var accRows) && accRows == 2)
+                    {
+                        count++;
+                    }
+                    stage = 0;
+                    break;
+            }
+        }
+        return count;
+    }
+
+    private static bool IsStrictScrollPass(ScanReport report)
+    {
+        var basePass = report.RowScrollOvershotCount == 0
+            && report.RowScrollRecoveryAcceptedCount == 0
+            && report.RowScrollStrictStopCount == 0
+            && report.RowScrollFalseAdvanceCount == 0;
+        if (!basePass)
+        {
+            return false;
+        }
+
+        if (report.EvidenceLevel < EvidenceLevel.VerifiedTwoRow)
+        {
+            return report.NonUnitRowScrollDoneCount == 0
+                && report.OverlapConfirmedTwoRowAcceptCount == 0;
+        }
+
+        if (report.NonUnitRowScrollDoneCount == 0 && report.OverlapConfirmedTwoRowAcceptCount == 0)
+        {
+            return true;
+        }
+
+        return report.AnchorVerify
+            && report.WheelAnchorConflictCount == 0
+            && report.VerifiedTwoRowScrollCount == report.NonUnitRowScrollDoneCount
+            && report.VerifiedTwoRowScrollCount == report.OverlapConfirmedTwoRowAcceptCount;
+    }
+
     private static bool IsCorrectnessPass(ScanReport report)
     {
         if (!report.Valid)
@@ -1991,13 +2095,8 @@ public static partial class ScanBenchmark
             && report.SlotSafetyPass
             && report.IncompleteRoiCount == 0
             && report.QuickAcceptCount == 0
-            && report.RowScrollOvershotCount == 0
-            && report.RowScrollRecoveryAcceptedCount == 0
             && report.RowScrollRecoveryFailCount == 0
-            && report.RowScrollStrictStopCount == 0
-            && report.RowScrollFalseAdvanceCount == 0
-            && report.NonUnitRowScrollDoneCount == 0
-            && report.OverlapConfirmedTwoRowAcceptCount == 0
+            && IsStrictScrollPass(report)
             && report.TargetVerificationConsistent
             && report.PanelMinimumFloorPass
             && report.OcrDrainConsistent
@@ -2164,6 +2263,10 @@ public static partial class ScanBenchmark
         public int RowScrollPartialMoveContinueCount { get; set; }
         public int RowScrollFalseAdvanceCount { get; set; }
         public int NonUnitRowScrollDoneCount { get; set; }
+        public int VerifiedTwoRowScrollCount { get; set; }
+        public int EarlyPanelCaptureCount { get; set; }
+        public int EarlyPanelDirectSwapCount { get; set; }
+        public EvidenceLevel EvidenceLevel { get; set; }
         public int PanelTargetEvidenceCount { get; set; }
         public int PanelNeighborRoundTripCount { get; set; }
         public int TargetVerificationEventCount { get; set; }

@@ -1014,6 +1014,15 @@ internal sealed class BgraCapturedFrame : CapturedFrame
     public override bool IsNewFrame => _isNewFrame;
     public override long FrameSequence => _frameSequence;
 
+    internal ReadOnlySpan<byte> RawBytes
+    {
+        get
+        {
+            var buffer = _buffer ?? throw new ObjectDisposedException(nameof(BgraCapturedFrame));
+            return buffer.AsSpan(0, _length);
+        }
+    }
+
     public override Color GetPixel(int x, int y)
     {
         var buffer = _buffer ?? throw new ObjectDisposedException(nameof(BgraCapturedFrame));

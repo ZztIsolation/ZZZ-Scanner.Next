@@ -5,7 +5,7 @@ namespace ZZZScannerNext.Scanning;
 public static partial class ScanBenchmark
 {
     // Order is the order in which the evidence became mandatory.
-    internal enum EvidenceLevel { Unknown, Legacy, Coverage, Positions, Details, Inventory, Returns, LevelPosition, Viewport }
+    internal enum EvidenceLevel { Unknown, Legacy, Coverage, Positions, Details, Inventory, Returns, LevelPosition, Viewport, VerifiedTwoRow, EarlyPanel }
     private static readonly Lazy<Dictionary<string, string>> VersionRules = new(() =>
     {
         using var stream = typeof(ScanBenchmark).Assembly.GetManifestResourceStream("rc-evidence-versions.json")
@@ -94,13 +94,15 @@ public static partial class ScanBenchmark
     // Only committed OCR results have position events. In-flight clicks at a
     // level stop are allowed but cannot fill a hole in the committed prefix.
     private static bool ValidatePrefix(IReadOnlyList<ScanEvent> events,
-        IReadOnlyDictionary<int, (int Row, int Column)> positions, int completed, bool detailed, bool requireReturns, bool requireLevelPosition)
+        IReadOnlyDictionary<int, (int Row, int Column)> positions, int completed, bool detailed, bool requireReturns, bool requireLevelPosition, bool allowEarlyPanel)
     {
         if (completed < 0 || positions.Count != completed) return false;
         int targets = 0, verified = 0, previous = 0;
         var filtered = new HashSet<int>();
         var checkedCells = new HashSet<(int Row, int Column)>();
         var fastCells = new HashSet<(int Row, int Column)>();
+        var earlyChecked = new Dictionary<(int Row, int Column), (string Mode, int Fields)>();
+        var earlyCells = new Dictionary<(int Row, int Column), (string Mode, int Fields)>();
         var returns = new HashSet<(int Row, int Column)>();
         bool pairDetails = false;
         int? stopOrdinal = null;
@@ -166,9 +168,57 @@ public static partial class ScanBenchmark
                     if (!TryReadEventInt(e, "logicalRow", out var row) || !m.Success ||
                         !int.TryParse(m.Groups[1].Value, out var col) || !fastCells.Add((row, col))) return false;
                     break;
+                case "PANEL_EARLY_CAPTURE_CONFIRMED":
+                    if (!allowEarlyPanel) return false;
+                    if (!TryReadEventInt(e, "logicalRow", out var er) || er <= 0
+                        || !TryReadEventInt(e, "column", out var ec) || ec is < 1 or > 9
+                        || !TryReadEventInt(e, "fields", out var eFields) || eFields is not (10 or 12)
+                        || !TryReadEventInt(e, "darkTroughFrame", out var darkFrame)
+                        || !TryReadEventInt(e, "firstFrame", out var firstEarlyFrame)
+                        || !TryReadEventInt(e, "secondFrame", out var secondEarlyFrame) || secondEarlyFrame <= firstEarlyFrame
+                        || !TryReadEventInt(e, "changedRois", out var changedRois) || changedRois < 2
+                        || !TryReadEventInt(e, "minContrast", out var minContrast)
+                        || !TryReadEventInt(e, "generation", out var earlyGen) || earlyGen < 0) return false;
+                    string earlyMode;
+                    if (HasExactEventField(e, "mode", "direct_swap"))
+                    {
+                        earlyMode = "direct_swap";
+                        if (darkFrame != 0 || firstEarlyFrame <= 0
+                            || !TryReadEventInt(e, "thirdFrame", out var thirdEarlyFrame) || thirdEarlyFrame <= secondEarlyFrame
+                            || minContrast < 180) return false;
+                    }
+                    else
+                    {
+                        if (e.Detail.Contains("mode=", StringComparison.Ordinal) && !HasExactEventField(e, "mode", "dark_trough"))
+                            return false;
+                        earlyMode = "dark_trough";
+                        if (darkFrame <= 0 || firstEarlyFrame <= darkFrame || minContrast < 140) return false;
+                        if (e.Detail.Contains("thirdFrame=", StringComparison.Ordinal)
+                            && (!TryReadEventInt(e, "thirdFrame", out var tf) || tf != 0)) return false;
+                    }
+                    if (!earlyChecked.TryAdd((er, ec), (earlyMode, eFields))) return false;
+                    break;
+                case "CELL_TIMING" when e.Detail.Contains("accept=s12_early_", StringComparison.Ordinal)
+                    || e.Detail.Contains("accept=s12_direct_", StringComparison.Ordinal):
+                    if (!allowEarlyPanel) return false;
+                    (string Mode, int Fields)? expectedEarly =
+                        HasExactEventField(e, "accept", "s12_early_12roi") ? ("dark_trough", 12)
+                        : HasExactEventField(e, "accept", "s12_early_10roi") ? ("dark_trough", 10)
+                        : HasExactEventField(e, "accept", "s12_direct_12roi") ? ("direct_swap", 12)
+                        : HasExactEventField(e, "accept", "s12_direct_10roi") ? ("direct_swap", 10)
+                        : null;
+                    if (expectedEarly is not { } exp) return false;
+                    if (!HasExactEventField(e, "visibleRois", $"{exp.Fields}/12")) return false;
+                    var em = Regex.Match(e.Detail, @"\bcol=(\d+)/");
+                    if (!TryReadEventInt(e, "logicalRow", out var eRow) || eRow <= 0
+                        || !em.Success || !int.TryParse(em.Groups[1].Value, out var eCol) || eCol is < 1 or > 9
+                        || !earlyCells.TryAdd((eRow, eCol), exp)) return false;
+                    break;
             }
         }
         if (requireReturns && pair.Count > 0 && !pairDetails) return false;
+        if (earlyChecked.Count != earlyCells.Count
+            || earlyChecked.Any(kv => !earlyCells.TryGetValue(kv.Key, out var actual) || actual != kv.Value)) return false;
         if (targets != completed || verified != completed || !checkedCells.SetEquals(fastCells)
             || !requireReturns && pair.Count != 0 && !pair.SequenceEqual(new[] { 1, 2, 1, 2 })) return false;
         for (int i = 1; i <= completed; i++)

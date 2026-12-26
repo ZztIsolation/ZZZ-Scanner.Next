@@ -15,6 +15,10 @@
     <FileVersion>1.0.54.0</FileVersion>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Scanner201Observe)' == 'true'">
+    <DefineConstants>$(DefineConstants);SCANNER_201_OBSERVE</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <Compile Remove="Launcher\**\*.cs" />
     <Compile Remove="Tests\**\*.cs" />
