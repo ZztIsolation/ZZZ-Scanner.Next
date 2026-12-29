@@ -30,7 +30,9 @@ if ($LiveUpgradeDir -or $ExpectedExportPath) {
         throw 'Live upgrade requires -ReleaseDir (old), -LiveUpgradeDir (new), -ExpectedExportPath and no custom client.'
     }
     $BrowserScript = Join-Path $PSScriptRoot 'probe-rc-upgrade-live.mjs'
-    $clientArgs = @((Resolve-Path -LiteralPath $LiveUpgradeDir).Path, (Resolve-Path -LiteralPath $ExpectedExportPath).Path)
+    $upgradeManifest = @(Get-ChildItem -LiteralPath $LiveUpgradeDir -File -Filter 'scanner-manifest-*.json')
+    if ($upgradeManifest.Count -ne 1) { throw 'Expected one upgrade manifest' }
+    $clientArgs = @($upgradeManifest[0].FullName, (Resolve-Path -LiteralPath $ExpectedExportPath).Path)
 }
 $client = if ($BrowserScript) { (Resolve-Path -LiteralPath $BrowserScript).Path } else { Join-Path $PSScriptRoot 'probe-rc-processes.mjs' }
 $run = Join-Path $base ('Experiments/1.0.54-rc3.2-e/integration/processes/' + [Guid]::NewGuid().ToString('N'))
@@ -139,7 +141,7 @@ $builds = @{
 }
 if ($ReleaseDir) { $builds.releaseManifest = $manifestHash }
 if ($LiveUpgradeDir) {
-    $builds.upgradeManifest = (Get-FileHash -LiteralPath (Join-Path $LiveUpgradeDir 'scanner-manifest-2.0.1.json')).Hash
+    $builds.upgradeManifest = (Get-FileHash -LiteralPath $upgradeManifest[0].FullName).Hash
 }
 $builds | ConvertTo-Json | Set-Content "$run/builds.json"
 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0-windows</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>' | Set-Content "$hostDir/Host.csproj"

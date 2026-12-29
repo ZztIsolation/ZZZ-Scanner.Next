@@ -34,10 +34,12 @@ Zero-injection Windows Drive Disc scanner and NativeAOT Helper for *Zenless Zone
 
 ## Current scope & 2.0.2 roadmap
 
+The [local 2.0.2 candidate (Chinese)](docs/design/2.0.2/README.md) aims to reduce false stops in large inventories. It tracks the selected card and grid movement, then rechecks the position when the scrollbar barely moves or the game responds late. Public downloads remain at 2.0.1.
+
 | Area | Current status (`2.0.1` / `Helper 1.4.0`) | Planned for `2.0.2` |
 | --- | --- | --- |
-| Local 1920×1080, 100% scaling, DXGI | Verified high-speed path (early panel capture + two-row scroll) | Further throughput gains under long sessions & background load |
-| Local 1280×720, 1600×900, 96 DPI | Verified conservative Fast OCR & anchor path | Evaluate high-speed eligibility |
+| Local 1920×1080, 100% scaling, DXGI | Verified high-speed path (early panel capture + two-row scroll) | Verify scan order, recovery, and sustained performance for one- and two-row moves |
+| Local 1280×720, 1600×900, 96 DPI | Verified conservative Fast OCR & anchor path | Verify continuous scanning with small scrollbar movements before evaluating high-speed support |
 | Non-1080p / custom DPI / Cloud client | Conservative safe path with automatic fallback | Dedicated live validation for multi-DPI, 1440p/4K, and cloud |
 | Native packet capture bridge | Supported via Helper `1.4.0` + capture engine `1.0.3` | Maintained alongside OCR path |
 

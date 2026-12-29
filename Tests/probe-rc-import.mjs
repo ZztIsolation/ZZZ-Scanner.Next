@@ -262,7 +262,30 @@ for (const retained of [false,true]) {
   await h.timeout('heartbeat',retained)
   record('END-03-watchdog-'+retained,retained?[{owner:'second',names:[fresh.名称],cleanup:false,removed:false}]:[],h.plans)
 }
-if (process.argv[3]) {
+if (process.argv[3] === '--navigation-202') {
+  // A trial can finish visiting every cell without authorizing removal.
+  // A verified positive control must still remove the in-scope sentinel.
+  for (const cleanup of [false,true]) for (const mode of ['trial','limit','verified','lost','replayed']) {
+    const h = isolated(sentinel, {version:'2.0.2'})
+    const socket = await h.connect()
+    await h.start('second',cleanup)
+    const verified = mode !== 'trial' && mode !== 'limit'
+    const terminal = {
+      ...complete, scanner:{appVersion:'2.0.2'}, queued:2, completed:2, itemCount:2,
+      partial:!verified, traversalComplete:mode !== 'limit', inventoryComplete:verified,
+      eligibleForRemoveMissing:verified, terminationCode:mode === 'limit' ? 'item_limit_reached' : null,
+    }
+    socket.emit('scan_item',fresh)
+    if (mode !== 'lost') socket.emit('scan_item',item(old.名称,2))
+    if (mode === 'replayed') socket.emit('scan_item',fresh)
+    socket.emit('scan_complete',terminal)
+    await h.drain()
+    const authorized = cleanup && mode === 'verified'
+    record('nav202-'+mode+'-'+cleanup,
+      [{owner:'second',cleanup:authorized,removed:authorized}],
+      h.plans.map(({owner,cleanup,removed})=>({owner,cleanup,removed})))
+  }
+} else if (process.argv[3]) {
   const files = fs.readdirSync(process.argv[3]).filter(f=>/^(nav|cap)-.*\.json$/.test(f))
   const cases = { 'cap-AllS':4,'cap-AllA':3,'cap-Zero':4,'cap-SingleA':4,'cap-Tie':4,'cap-FalseA':4,
     'cap-PairLost':4,'cap-Lost':4,'cap-BlackLost':4,'cap-ShiftOnly':4,'cap-ShiftedEpoch':4,

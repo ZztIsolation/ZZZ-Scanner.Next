@@ -29,12 +29,32 @@ $contract = switch ($Scenario) {
 $binary = (Resolve-Path -LiteralPath $Candidate).Path
 $root = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 $exitRecord = Get-Content -LiteralPath (Join-Path $root 'exit.json') -Raw | ConvertFrom-Json
+$appHost = [IO.Path]::GetExtension($binary) -ieq '.exe'
+if ($appHost) {
+    $launcher = $binary
+    if ($exitRecord.appHostSha256 -ne (Get-FileHash -LiteralPath $binary).Hash) { throw '启动程序与记录不符。' }
+    $binary = [IO.Path]::ChangeExtension($binary, '.dll')
+} elseif ($exitRecord.PSObject.Properties['appHostSha256']) {
+    throw '本轮通过 EXE 运行，请用同一 EXE 核验。'
+}
 if ($exitRecord.exitCode -isnot [long] -or $exitRecord.exitCode -ne $contract[0]) { throw '退出码与预期场景不一致。' }
 if ($exitRecord.sha256 -ne (Get-FileHash -LiteralPath $binary).Hash) { throw '候选文件与扫描记录不一致。' }
 $dirs = @(Get-ChildItem -LiteralPath (Join-Path $root 'scans') -Directory)
 if ($dirs.Count -ne 1) { throw '需要一次独立的扫描记录。' }
 $dir = $dirs[0].FullName
 $lines = Get-Content -LiteralPath (Join-Path $dir 'scan.log')
+if ($appHost) {
+    # The two packages may have byte-identical EXE and DLL files. Verify the actual launch location.
+    $started = Get-Content -LiteralPath (Join-Path $root 'started.json') -Raw | ConvertFrom-Json
+    $process = @($lines -cmatch ' SCAN_PROCESS:')
+    $app = @($lines -cmatch ' AppVersion=')
+    if ($exitRecord.PSObject.Properties['timedOut'] -or $started.pid -ne $exitRecord.pid -or
+        $started.appHostSha256 -ne $exitRecord.appHostSha256 -or $started.sha256 -ne $exitRecord.sha256 -or
+        $process.Count -ne 1 -or $process[0] -cnotmatch " SCAN_PROCESS: pid=$([long]$started.pid), " -or
+        $app.Count -ne 1 -or !$app[0].Contains(", ExecutablePath=$launcher, ExecutableLastWriteTime=", [StringComparison]::OrdinalIgnoreCase)) {
+        throw '启动进程或实际程序路径与候选记录不符。'
+    }
+}
 $start = @($lines -match 'Start scan\.')
 $arguments = @($exitRecord.arguments)
 function Read-RecordedArgument([string] $Key) {
@@ -73,6 +93,7 @@ if ($start.Count -ne 1 -or $capture -notin 'dxgi','gdi' -or $limit -lt 0 -or
 }
 $version = Get-RcEvidenceVersion $lines
 if ((Get-RcProducerStamp $binary) -cne $version.Stamp) { throw '日志版本与采集 DLL 不符。' }
+if ($version.Stamp -ceq '2.0.2-c4-grid-observe' -and $RequireTiming) { throw '旁路构建不能用于正式测速。' }
 if (@($lines -match 'Traversal:').Count -ne 1 -or !($lines -match 'Traversal: overlap-signature-page\.') -or
     @($lines -match 'SelectionAnchorMode=').Count -ne 1) { throw '遍历模式缺失或冲突。' }
 $PSNativeCommandUseErrorActionPreference = $false
@@ -99,7 +120,8 @@ if ($metrics['termination_code'] -ne $summary.terminationCode -or
     $metrics['last_failed'] -ne [string]$summary.Failed) {
     throw '扫描摘要与终止日志不一致。'
 }
-$measurement = Get-RcMeasurement $lines $summary $capture (!$exceptional -and !$mask -and !$delta)
+$measurement = Get-RcMeasurement $lines $summary $capture (!$exceptional -and !$mask -and !$delta -and
+    $version.Stamp -cne '2.0.2-c4-grid-observe')
 if ($RequireTiming -and !$measurement.Eligible) { throw "不适用性能对照 $($measurement.Reasons -join ',')" }
 $reference = Get-Content -LiteralPath $ReferenceExport -Raw | ConvertFrom-Json -NoEnumerate
 if ($reference -isnot [array]) { throw '对照文件应为全仓导出的数组。' }
@@ -160,8 +182,9 @@ if ($summary.terminationCode -eq 'non_level_15_stop') {
     ($limit -gt 0 -and $limit -le $expected)) { throw '未确认全仓末尾或超过指定上限。' }
 
 $coverage = $summary.PSObject.Properties['InventoryComplete']
+$shouldAuthorize = $mode -eq 'full' -and !$version.GridTrial
 if (($version.Coverage -and !$coverage) -or ($coverage -and
-    ($coverage.Value -isnot [bool] -or $coverage.Value -ne ($mode -eq 'full') -or !$version.Coverage)) -or
+    ($coverage.Value -isnot [bool] -or $coverage.Value -ne $shouldAuthorize -or !$version.Coverage)) -or
     $summary.status -cne $contract[1] -or $summary.items -ne $expected -or
     (!$exceptional -and $summary.partial -ne ($mode -eq 'level')) -or
     ($summary.TraversalComplete -and ($summary.confirmedCount -ne $total -or $summary.Visited -ne $total -or
@@ -176,6 +199,9 @@ if ($exceptional) { Assert-RcRetainedEvidence $lines $bench $version $summary }
 $closed = $summary.TraversalComplete
 $partialStop = $mode -in 'level','Cancelled','Interrupted'
 if (!$partialStop -and $summary.Visited -ne $summary.Queued+$summary.Filtered) { throw '访问位置与入队数不符。' }
+if ($version.Stamp -ceq '2.0.2-c4-grid-observe') {
+    Assert-RcNavigationObservation $exitRecord.observation $version.Stamp $dir $lines $summary $total
+}
 
 # Each confirmed viewport must follow the last released step. Track retries
 # in log order so a previous successful check cannot mask a later conflict.
@@ -190,13 +216,55 @@ if ($version.Viewport) {
     $tailSeen = $false
     $physicalCount = 0
     $advance = 0
-    foreach ($line in ($lines -match ' (INVENTORY_END_OBSERVED:|ITEM_FILTERED:|VIEWPORT_|WHEEL_ANCHOR_BOTTOM_CONFIRMED:|WHEEL_ANCHOR_DECISION:|ROW_SCROLL_DONE:|OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED:|OVERLAP_SCROLL_ACCEPTED:|CELL_TIMING:|FIRST_PAIR_COMMIT:|ROW_SCROLL_START:|ROW_SCROLL_TICK:|CELL_MOVE:|CELL_CLICK:)')) {
+    $gridPairs = Get-RcGridPairs $version $exitRecord $lines ($closed -and $total -eq 0)
+    if ($version.Grid -and !$exceptional -and $mode -eq 'limit' -and $rarities -ceq 'S,A,B' -and
+        $total -gt 45 -and $limit -in 27,36,37 -and
+        @($lines -cmatch ' ROW_SCROLL_START:').Count -ne [math]::Ceiling(($limit-27)/9)) {
+        throw '限量任务滚动次数不符。'
+    }
+    $gridRows = 0
+    $gridSample = 0
+    $endReturn = $null
+    $previousGrid = ''
+    foreach ($line in ($lines -match ' (GRID_DECISION:|GRID_END_RETURN:|INVENTORY_END_OBSERVED:|ITEM_FILTERED:|VIEWPORT_|WHEEL_ANCHOR_BOTTOM_CONFIRMED:|WHEEL_ANCHOR_DECISION:|ROW_SCROLL_DONE:|OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED:|OVERLAP_SCROLL_ACCEPTED:|CELL_TIMING:|FIRST_PAIR_COMMIT:|ROW_SCROLL_START:|ROW_SCROLL_TICK:|CELL_MOVE:|CELL_CLICK:)')) {
         if ($complete) { throw '视口验证不完整。' }
-        if ($line -match ' INVENTORY_END_OBSERVED:') {
+        if ($line -match ' GRID_DECISION:') {
+            if (!$version.Grid -or $wheel -ne 'moved' -or $gridRows -or
+                $line -notmatch "GRID_DECISION: top=$top, sample=([1-9][0-9]*), action=(\w+), candidate=(\w+),") {
+                throw '网格裁决顺序不符。'
+            }
+            if ([int]$Matches[1] -ne ++$gridSample) { throw '网格样本序号异常。' }
+            if ($Matches[2] -eq 'Commit') {
+                if (($Matches[3] -ne 'OneRow' -and !($gridPairs -and $Matches[3] -eq 'TwoRows')) -or
+                    $previousGrid -ne $Matches[3]) { throw '缺少连续确认。' }
+                $gridRows = if ($Matches[3] -eq 'OneRow') { 1 } else { 2 }
+            }
+            $previousGrid = if ($Matches[2] -eq 'Observe') { $Matches[3] } else { '' }
+        } elseif ($line -match ' GRID_END_RETURN:') {
+            if (!$version.Grid -or $endPhase -ne 'stopped' -or $null -ne $endReturn -or
+                $line -cnotmatch " GRID_END_RETURN: top=$top, observed=(True|False), gridMatches=([0-9]+)$") {
+                throw '末尾回弹证明重复、乱序或位置不符。'
+            }
+            $endReturn = [pscustomobject]@{ Observed=$Matches[1] -ceq 'True'; GridMatches=[int]$Matches[2] }
+        } elseif ($line -match ' INVENTORY_END_OBSERVED:') {
             if ($tailSeen -or ($total -gt 36 -and $endPhase -ne 'counted') -or
                 $line -notmatch 'totalRows=(\d+), lastRowColumns=(\d+), count=(\d+)(,|$)' -or
                 [int]$Matches[1] -ne [math]::Ceiling($total/9) -or [int]$Matches[2] -ne (($total-1)%9+1) -or
                 [int]$Matches[3] -ne $total) { throw '视口验证不完整。' }
+            if ($version.Grid -and $total -gt 36) {
+                # A full last row has no empty cell to distinguish it from a swallowed wheel.
+                if ($total % 9 -eq 0) {
+                    if (!$endReturn -or !$endReturn.Observed -or $top -ne $total/9 - 3) {
+                        throw '满尾行缺少当前位置的回弹证明。'
+                    }
+                    $header = $summary.PSObject.Properties['initialCount']
+                    if (!$version.GridTrial -and $header -and $null -ne $header.Value -and
+                        ($header.Value -isnot [long] -or $header.Value -gt $total)) { throw '满尾行与初始仓库数量冲突。' }
+                }
+                if (!$version.GridTrial -and (!$endReturn -or $endReturn.GridMatches -lt 2)) {
+                    throw '末尾网格位置未连续确认。'
+                }
+            }
             $tailSeen = $true
         } elseif ($line -match ' VIEWPORT_CONFLICT: phase=(\w+), top=(\d+),') {
             $key = "$($Matches[1])/$($Matches[2])"
@@ -231,6 +299,7 @@ if ($version.Viewport) {
             }
         } elseif ($line -match ' WHEEL_ANCHOR_BOTTOM_CONFIRMED: fromTop=(\d+),') {
             if ([int]$Matches[1] -ne $top -or $wheel -ne 'moved') { throw '视口顺序异常。' }
+            $endReturn = $null
             $wheel = 'idle'
             $entered = $false
             $endPhase = 'stopped'
@@ -241,6 +310,7 @@ if ($version.Viewport) {
                 throw '滚动决策缺失或乱序。'
             }
             $advance = [int]$Matches[1]
+            if ($version.Grid -and ($gridRows -ne $advance -or $Matches[2] -ne 'anchor')) { throw '网格位移与实际推进不符。' }
             if (($Matches[2] -eq 'fallback' -and $line -notmatch 'reason=verified_overlap_one_row') -or
                 ($advance -eq 2 -and $line -notmatch 'reason=verified_two_row_recovery')) { throw '无效的滚动恢复。' }
             $wheel = 'decided'
@@ -261,6 +331,10 @@ if ($version.Viewport) {
             if (!$entered -or $conflict -or $needsProbe) { throw '视口验证不完整。' }
             if ($Matches[1] -eq 'START') {
                 if ($wheel -ne 'idle') { throw '视口顺序异常。' }
+                $previousGrid = ''
+                $endReturn = $null
+                $gridRows = 0
+                $gridSample = 0
                 $wheel = 'started'
             } else {
                 if ($wheel -notin 'started','moved') { throw '视口顺序异常。' }

@@ -19,7 +19,7 @@ public sealed partial class ScanController
         double WaitMilliseconds,
         string Message);
 
-    internal static SelectionGridCell? ResolveExpectedSelection(GameWindow window, ScanProfile profile)
+    internal static SelectionGridCell? ResolveExpectedSelection(INavigationWindow window, ScanProfile profile)
     {
         if (window.LastLeftClick is not { } click || !SelectionClickMapper.IsEpochCurrent(click, window.WheelEpoch))
         {
@@ -37,7 +37,7 @@ public sealed partial class ScanController
     }
 
     private static async Task<AnchorBaselineResult> ConfirmAnchorBaselineAsync(
-        GameWindow window,
+        INavigationWindow window,
         ScanProfile profile,
         Rectangle listGridRect,
         IReadOnlyList<Rectangle> rowSignatureRects,
@@ -46,7 +46,11 @@ public sealed partial class ScanController
         int visibleTopLogicalRow,
         bool forceActive,
         ScanLog scanLog,
-        CancellationToken token, ViewportContinuity? continuity = null)
+        CancellationToken token, ViewportContinuity? continuity = null
+#if SCANNER_202_OBSERVE
+        , ObservedScroll202? observe = null
+#endif
+        )
     {
         var expected = forceActive ? null : ResolveExpectedSelection(window, profile);
         var stopwatch = Stopwatch.StartNew();
@@ -73,7 +77,7 @@ public sealed partial class ScanController
                 scanLog.WriteEvent(
                     "WHEEL_ANCHOR_ARM",
                     $"fromTop={visibleTopLogicalRow}, attempt={attempt}, cell={target}, reason={armReason}");
-                await Task.Delay(Math.Max(80, profile.ClickDelayMs), token);
+                await window.DelayAsync(Math.Max(80, profile.ClickDelayMs), token);
                 window.MoveCursor(neutralPoint);
             }
 
@@ -86,20 +90,26 @@ public sealed partial class ScanController
             ViewportSignatures? previous = null;
             var generation = window.CaptureGeneration;
             var lastFrameSequence = -1L;
-            var attemptWatch = Stopwatch.StartNew();
+            var attemptStart = window.Timestamp;
             var restarts = 0;
             var sample = 0;
-            while (attemptWatch.ElapsedMilliseconds < BaselineConfirmTimeoutMilliseconds)
+            while (window.Since(attemptStart) < BaselineConfirmTimeoutMilliseconds)
             {
                 token.ThrowIfCancellationRequested();
                 if (sample > 0)
                 {
-                    await Task.Delay(Math.Max(1, pollMilliseconds), token);
+                    await window.DelayAsync(Math.Max(1, pollMilliseconds), token);
                 }
 
                 sample++;
                 var viewport = CaptureViewportSignatures(window, listGridRect, rowSignatureRects, profile,
-                    staticSample: sample > 2);
+                    staticSample: sample > 2
+#if SCANNER_202_OBSERVE
+                    , observe: observe
+#else
+                    , measureGrid: continuity?.GridNavigation == true && sample > 1
+#endif
+                    );
                 if (generation != window.CaptureGeneration)
                 {
                     generation = window.CaptureGeneration;
@@ -107,7 +117,7 @@ public sealed partial class ScanController
                     lastFrameSequence = -1;
                     gate = new SelectionAnchorBaselineGate(expectedCell);
                     if (++restarts > 2) break;
-                    attemptWatch.Restart();
+                    attemptStart = window.Timestamp;
                 }
                 lastViewport = viewport;
                 var isFresh = FrameFreshness.IsDistinctNewFrame(viewport.IsNewFrame, viewport.FrameSequence, lastFrameSequence);
@@ -117,7 +127,7 @@ public sealed partial class ScanController
                 var confirmed = gate.Observe(viewport.Anchor, stable, isFresh);
                 scanLog.WriteEvent(
                     "WHEEL_ANCHOR_BASELINE_SAMPLE",
-                    $"fromTop={visibleTopLogicalRow}, attempt={attempt}, sample={sample}, elapsedMs={attemptWatch.Elapsed.TotalMilliseconds:F1}, expected={expectedCell}, {viewport.Anchor?.Describe()}, stableWithPrevious={stable}, isNewFrame={isFresh}, matchingFrames={gate.MatchingFrames}, frame={window.LastCaptureDiagnostic}");
+                    $"fromTop={visibleTopLogicalRow}, attempt={attempt}, sample={sample}, elapsedMs={window.Since(attemptStart):F1}, expected={expectedCell}, {viewport.Anchor?.Describe()}, stableWithPrevious={stable}, isNewFrame={isFresh}, matchingFrames={gate.MatchingFrames}, frame={window.LastCaptureDiagnostic}");
                 if (isFresh)
                 {
                     previous = viewport;
@@ -126,6 +136,9 @@ public sealed partial class ScanController
 
                 if (confirmed)
                 {
+                    if (continuity?.GridNavigation == true &&
+                        (viewport.Measurement is not { } frame || !GridEvidence202.Aligned(frame)))
+                        continue;
                     scanLog.WriteEvent(
                         "WHEEL_ANCHOR_BASELINE",
                         $"fromTop={visibleTopLogicalRow}, usable=True, expected={expectedCell}, attempt={attempt}, waitMs={stopwatch.Elapsed.TotalMilliseconds:F1}, {viewport.Anchor?.Describe()}");
@@ -141,7 +154,7 @@ public sealed partial class ScanController
 
             scanLog.WriteEvent(
                 "WHEEL_ANCHOR_BASELINE_MISMATCH",
-                $"fromTop={visibleTopLogicalRow}, attempt={attempt}, expected={expectedCell}, lastObserved={gate.LastObserved?.ToString() ?? "none"}, matchingFrames={gate.MatchingFrames}, observations={gate.Observations}, elapsedMs={attemptWatch.Elapsed.TotalMilliseconds:F1}");
+                $"fromTop={visibleTopLogicalRow}, attempt={attempt}, expected={expectedCell}, lastObserved={gate.LastObserved?.ToString() ?? "none"}, matchingFrames={gate.MatchingFrames}, observations={gate.Observations}, elapsedMs={window.Since(attemptStart):F1}");
             if (attempt == 1)
             {
                 scanLog.SaveListSnapshot(window, listGridRect, $"anchor-baseline-mismatch-top-{visibleTopLogicalRow}.png");

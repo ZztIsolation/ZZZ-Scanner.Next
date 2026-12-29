@@ -9,6 +9,13 @@
     <RootNamespace>ZZZScannerNext.RegressionTests</RootNamespace>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Scanner202Trial)' == 'true'">
+    <DefineConstants>$(DefineConstants);SCANNER_202_TRIAL</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Scanner202Observe)' == 'true'">
+    <DefineConstants>$(DefineConstants);SCANNER_202_OBSERVE</DefineConstants>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(Scanner201Observe)' == 'true'">
     <DefineConstants>$(DefineConstants);SCANNER_201_OBSERVE</DefineConstants>
   </PropertyGroup>

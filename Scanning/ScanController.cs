@@ -179,6 +179,10 @@ public sealed partial class ScanController
             requestedCapture201);
         runtimeState.NavObserve201 = NavigationObservation201Sink.TryCreateFromEnvironment();
 #endif
+#if SCANNER_202_OBSERVE
+        runtimeState.NavObserve202 = NavigationObservation202Sink.TryCreateFromEnvironment();
+        scanLog.AlignmentEnabled = runtimeState.NavObserve202 != null;
+#endif
         var adaptiveTimingActive = runtimeState.AdaptiveTimingActive;
         runtimeState.Anchor = ResolveSelectionAnchor(options, profile, scanLog);
         if (rowAdvanceMode != RowAdvanceMode.WheelVerified && runtimeState.Anchor.Enabled)
@@ -190,10 +194,14 @@ public sealed partial class ScanController
             scanLog.WriteEvent("ROW_ADVANCE_MODE_OVERRIDDEN", "from=NativeEdgeClick, to=WheelVerified, reason=game_behavior_changed");
         if (rowAdvanceMode == RowAdvanceMode.NativeEdgeClick)
             scanLog.WriteEvent("EDGE_CLICK_GAME_BEHAVIOR_WARNING", "reason=last_row_click_no_longer_scrolls_since_2026_11");
-#if SCANNER_201_OBSERVE
+#if SCANNER_202_OBSERVE
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}" + (", candidate=" + NavigationObservation202Sink.BuildStamp));
+#elif SCANNER_202_TRIAL
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.2-grid-trial");
+#elif SCANNER_201_OBSERVE
         scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1-s04-observe");
 #else
-        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.1");
+        scanLog.WriteEvent("SCAN_PROCESS", $"pid={Environment.ProcessId}, candidate=2.0.2");
 #endif
         scanLog.Write($"SelectionAnchorMode={runtimeState.Anchor.Mode}, SelectionAnchorSource={runtimeState.Anchor.Source}");
 
@@ -395,7 +403,11 @@ public sealed partial class ScanController
                 else if (verified)
                 {
                     runtimeState.Positions = new VerifiedInventoryTraversal(profile.VisibleColumns);
-                    runtimeState.Continuity = new ViewportContinuity(window, profile, scanLog, count);
+                    runtimeState.Continuity = new ViewportContinuity(window, profile, scanLog, count)
+#if !SCANNER_201_OBSERVE && !SCANNER_202_OBSERVE
+                        { GridNavigation = true }
+#endif
+                        ;
                     // Never skip reset on the strength of a small OCR number alone.
                     var shortPage = await TryCountSingleViewportAsync(window, profile, scanLog, linked.Token);
                     if (shortPage.HasValue)
@@ -544,8 +556,7 @@ public sealed partial class ScanController
         var outcome = ScanOutcome.Decide(failureCode ?? counters.StopReason, canceled,
             captureCompleted, counters.TraversalComplete, counters.Queued, counters.Completed, counters.Failed,
             options.MaxItems, counters.StopAfterIndex, options.StopAtNonLevel15,
-            coverageVerified: counters.Inventory.Confirmed == counters.Visited
-                && counters.Visited == counters.Queued + counters.Filtered);
+            coverageVerified: counters.HasVerifiedCoverage);
         var terminationCode = outcome.Code;
         var partial = outcome.Partial;
         var exportFile = Path.Combine(outputDir, partial ? "export.partial.json" : "export.json");
@@ -609,6 +620,9 @@ public sealed partial class ScanController
             counters.Failed,
             counters.Filtered,
             sessionClock.ElapsedMilliseconds);
+#endif
+#if SCANNER_202_OBSERVE
+        runtimeState.NavObserve202?.ExportToDirectory(outputDir, outcome.Status, sessionClock.ElapsedMilliseconds);
 #endif
         var terminalSnapshot = new ScanTerminalSnapshot(
             outputDir,
@@ -1377,6 +1391,14 @@ public sealed partial class ScanController
         var lastScrollChangedViewport = false;
         RowVisualSignature[]? settledRows = null;
         var guardIterations = Math.Max(totalRows * 4, 16);
+        bool gridPairs = runtimeState.Continuity?.GridNavigation == true;
+#if SCANNER_202_TRIAL
+        gridPairs &= Environment.GetEnvironmentVariable("ZZZ_SCANNER_202_DOUBLE") == "1";
+#endif
+        int stableGridSteps = 0;
+        int gridGeneration = window.CaptureGeneration;
+        if (runtimeState.Continuity?.GridNavigation == true)
+            scanLog.WriteEvent("GRID_MODE", $"pairs={gridPairs}");
         for (var iteration = 1; scannedLogicalRows.Count < totalRows && iteration <= guardIterations; iteration++)
         {
             token.ThrowIfCancellationRequested();
@@ -1463,7 +1485,9 @@ public sealed partial class ScanController
                     deferredRowCounts[logicalRow] = deferredRowCounts.GetValueOrDefault(logicalRow) + 1;
                     // At the bottom the next viewport may never exist. Retry
                     // once after revalidating this one, then allow normal deferral.
-                    resumeHere = unknown && deferredRowCounts[logicalRow] == 1;
+                    resumeHere = unknown && (deferredRowCounts[logicalRow] == 1 ||
+                        runtimeState.Continuity?.GridNavigation == true && options.MaxItems > 0 &&
+                        options.Rarities.Count == 3 && options.MaxItems <= logicalRow * columns);
                     scannedThisViewport = true;
                     lastScrollChangedViewport = false;
                     scanLog.WriteEvent("OVERLAP_ROW_DEFERRED_AFTER_PANEL_TIMEOUT", $"iteration={iteration}, logicalRow={logicalRow}, visualRow={visualRow}, resumeColumn={resumeColumn}, maxColumns={maxColumns}, deferCount={deferredRowCounts[logicalRow]}, visibleTopLogicalRow={visibleTopLogicalRow}, state={viewportState}, reason={ex.InnerException?.Message ?? ex.Message}, scannedRows={scannedLogicalRows.Count}/{totalRows}");
@@ -1682,6 +1706,10 @@ public sealed partial class ScanController
             var navHandoffAttempts201 = 0;
             var navCommitted201 = false;
 #endif
+#if SCANNER_202_OBSERVE
+            using var navObserver202 = runtimeState.NavObserve202?.Begin(iteration, visibleTopLogicalRow, token);
+            navObserver202?.RecordCoverage(scannedLogicalRows);
+#endif
             var scroll = await ScrollVerifiedRowAsync(
                 window,
                 profile,
@@ -1701,21 +1729,32 @@ public sealed partial class ScanController
 #if SCANNER_201_OBSERVE
                 , navObserve201: navObserver201, navIteration: iteration
 #endif
-                );
+#if SCANNER_202_OBSERVE
+                , navObserve202: navObserver202
+#endif
+                , pendingOffset: Enumerable.Range(0, 4).FirstOrDefault(
+                    i => !scannedLogicalRows.Contains(visibleTopLogicalRow + i), -1)
+                , gridPairs: gridPairs, estimatedCount: inventory.Estimate,
+                gridStability: (gridGeneration, stableGridSteps));
 #if SCANNER_201_OBSERVE
             try
             {
 #endif
+            int handoffGeneration = window.CaptureGeneration;
             if (scroll.AfterRows is { } released)
             {
                 if (runtimeState.Continuity is { } next)
                 {
                     if (scroll.Proof == RowShiftProof.Bottom)
                     {
-                        if (!await next.CheckAsync(visibleTopLogicalRow, released, "bottom", token, scroll.Thumb))
+                        if (scroll.GridOriginConfirmed)
+                        {
+                            scanLog.WriteEvent("VIEWPORT_CONFIRMED", $"phase=bottom, top={visibleTopLogicalRow}, retry=0, proof=grid_origin");
+                        }
+                        else if (!await next.CheckAsync(visibleTopLogicalRow, released, "bottom", token, scroll.Thumb))
                             released = CaptureRowSignatures(window, rowSignatureRects);
                     }
-                    else next.Remember(visibleTopLogicalRow + scroll.RowsAdvanced, released, scroll.Thumb);
+                    else if (!next.GridNavigation) next.Remember(visibleTopLogicalRow + scroll.RowsAdvanced, released, scroll.Thumb);
                 }
                 else window.SetResumeCheck(() => SameViewport(released, CaptureRowSignatures(window, rowSignatureRects)));
 #if SCANNER_201_OBSERVE
@@ -1746,11 +1785,17 @@ public sealed partial class ScanController
             }
             if (scroll.Proof == RowShiftProof.Bottom)
             {
+#if SCANNER_202_OBSERVE
+                navObserver202?.Complete(scroll, committed: false, finalTop: visibleTopLogicalRow);
+#endif
                 if (unknown)
                 {
                     if (runtimeState.Continuity is null || settledRows is null)
                         throw NavigationFailure("无法核对末行位置。");
-                    runtimeState.Continuity.BeginTailCheck(scroll.Thumb, window.ScrollRecovery.ObservedPitch(window.CaptureGeneration));
+                    if (scroll.GridOriginConfirmed && handoffGeneration == window.CaptureGeneration)
+                        runtimeState.Continuity.Remember(visibleTopLogicalRow, settledRows, scroll.Thumb);
+                    runtimeState.Continuity.BeginTailCheck(scroll.Thumb, window.ScrollRecovery.ObservedPitch(window.CaptureGeneration),
+                        scroll.GridOriginConfirmed && handoffGeneration == window.CaptureGeneration ? scroll.AfterRows : null);
                     var tail = await ReadVisiblePrefixAsync(window, profile, 4, scanLog, token, runtimeState.Continuity, visibleTopLogicalRow);
                     if (!await runtimeState.Continuity.CheckAsync(visibleTopLogicalRow, null, "tail", token))
                     {
@@ -1758,6 +1803,9 @@ public sealed partial class ScanController
                         if (!await runtimeState.Continuity.CheckAsync(visibleTopLogicalRow, null, "tail", token))
                             throw NavigationFailure("末行位置反复变化，无法确认末行数量。");
                     }
+                    if (runtimeState.Continuity.GridNavigation &&
+                        (handoffGeneration != window.CaptureGeneration || !scroll.AcceptsTail(tail, columns, inventory.Initial, counters.Visited)))
+                        throw NavigationFailure("尚无法确认最后一行，已保留本次结果。");
                     if (!inventory.ConfirmTail(scannedLogicalRows, visibleTopLogicalRow, columns, counters.Visited, tail))
                         throw NavigationFailure("无法确认已扫行或仓库末行，已保留本次结果。");
                     totalRows = visibleTopLogicalRow + 3;
@@ -1777,35 +1825,32 @@ public sealed partial class ScanController
             }
             if (!scroll.Success)
             {
+#if SCANNER_202_OBSERVE
+                navObserver202?.Complete(scroll, committed: false, finalTop: visibleTopLogicalRow);
+#endif
                 scanLog.SaveNavigationFailure(window, listGridRect, visibleTopLogicalRow);
                 throw NavigationFailure($"重叠签名扫描滚动失败：{scroll.Message}", scroll.DiagnosticDetails);
             }
 
             var signatureEvidence = scroll.Evidence;
             var rowsAdvanced = scroll.RowsAdvanced;
-            if (rowsAdvanced == 2 && scroll.Proof == RowShiftProof.TwoRows
-                && CanRecoverOverlap(scannedLogicalRows, visibleTopLogicalRow, maxVisibleTop, totalRows)
-                && scroll.AfterRows is { } confirmedRows)
+            if (runtimeState.Continuity is { GridNavigation: true } && settledRows == null)
+                throw NavigationFailure("滚动后未能确认列表。");
+            visibleTopLogicalRow = await CommitVerifiedScrollAsync(window, profile, scroll,
+                scannedLogicalRows, visibleTopLogicalRow, maxVisibleTop, totalRows, rowSignatureRects,
+                runtimeState.Positions, scanLog, token,
+                runtimeState.Continuity?.GridNavigation == true ? handoffGeneration : null);
+            if (runtimeState.Continuity is { GridNavigation: true } confirmed)
             {
-                // The recovered shift also requires a delayed sample before updating coverage.
-                var generation = window.CaptureGeneration;
-                await Task.Delay(Math.Max(60, profile.LoadPollMs), token);
-                if (!SameViewport(confirmedRows, CaptureRowSignatures(window, rowSignatureRects))
-                    || generation != window.CaptureGeneration)
-                    throw NavigationFailure("滚动后列表位置再次变化，已保留已识别的驱动盘。");
-                runtimeState.Positions?.RecoverTwoRows(visibleTopLogicalRow);
-                scanLog.WriteEvent("OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED",
-                    $"fromTop={beforeTop}, toTop={beforeTop + 2}, firstPending={beforeTop + 3}, coveredThrough={beforeTop + 2}");
+                confirmed.Remember(visibleTopLogicalRow, settledRows!, scroll.Thumb);
+                stableGridSteps = gridGeneration != handoffGeneration || scroll.CoolDown ? 0 : stableGridSteps + 1;
+                gridGeneration = handoffGeneration;
             }
-            else if (rowsAdvanced == 1)
-                runtimeState.Positions?.Advance(visibleTopLogicalRow, rowsAdvanced,
-                    scroll.Proof is RowShiftProof.Anchor or RowShiftProof.Overlap);
-            else
-                throw NavigationFailure("无法确认滚动后所有待扫描行仍在画面内。", scroll.DiagnosticDetails);
-
-            visibleTopLogicalRow = Math.Min(maxVisibleTop, visibleTopLogicalRow + rowsAdvanced);
 #if SCANNER_201_OBSERVE
             navCommitted201 = true;
+#endif
+#if SCANNER_202_OBSERVE
+            navObserver202?.Complete(scroll, committed: true, finalTop: visibleTopLogicalRow);
 #endif
             lastScrollChangedViewport = true;
             scanLog.WriteEvent("OVERLAP_SCROLL_ACCEPTED", $"iteration={iteration}, fromTop={beforeTop}, toTop={visibleTopLogicalRow}, rowsAdvanced={rowsAdvanced}, decision={signatureEvidence.Decision}, signatureBestRows={signatureEvidence.BestRows}, signatureBestScore={signatureEvidence.BestScore}, signatureSecondScore={signatureEvidence.SecondScore}, signatureMargin={signatureEvidence.Margin}, reason={signatureEvidence.Reason}, scannedThisViewport={scannedThisViewport}, scannedRows={scannedLogicalRows.Count}/{totalRows}");
@@ -1841,7 +1886,7 @@ public sealed partial class ScanController
             throw NavigationFailure("扫描位置数与仓库数量不一致，已保留本次结果。");
         // After actually visiting the final row, a second view is available.
         // A transient missing tile must not grant removal of the omitted disc.
-        if (verifyEnd && (lastRowColumns < columns || singlePage))
+        if (verifyEnd && (lastRowColumns < columns || singlePage || runtimeState.Continuity?.GridNavigation == true))
         {
             var finalCount = await ReadVisiblePrefixAsync(window, profile, singlePage ? 1 : 4,
                 scanLog, token, runtimeState.Continuity, visibleTopLogicalRow);
@@ -1853,6 +1898,42 @@ public sealed partial class ScanController
         counters.TraversalComplete = true;
         scanLog.Write($"End: overlap-signature-page completed. visited={counters.Visited}, expectedInventory={inventoryCount}, queued={counters.Queued}, completed={counters.Completed}, failed={counters.Failed}.");
         Report(progress, counters, $"已完成重叠签名扫描：访问 {counters.Visited}/{inventoryCount}。");
+    }
+
+    internal static async Task<int> CommitVerifiedScrollAsync(INavigationWindow window, ScanProfile profile,
+        ScrollRowsResult scroll, IReadOnlySet<int> scannedLogicalRows, int visibleTopLogicalRow,
+        int maxVisibleTop, int totalRows, IReadOnlyList<Rectangle> rowSignatureRects,
+        VerifiedInventoryTraversal? positions, ScanLog scanLog, CancellationToken token, int? expectedGeneration = null)
+    {
+        if (!scroll.Success) throw NavigationFailure(scroll.Message, scroll.DiagnosticDetails);
+        var rowsAdvanced = scroll.RowsAdvanced;
+        token.ThrowIfCancellationRequested();
+        if (expectedGeneration.HasValue && (expectedGeneration != window.CaptureGeneration ||
+            rowsAdvanced is not (1 or 2) || visibleTopLogicalRow + rowsAdvanced > maxVisibleTop ||
+            Enumerable.Range(visibleTopLogicalRow, rowsAdvanced + 1).Any(row => !scannedLogicalRows.Contains(row))))
+            throw NavigationFailure("滚动后仍有未核对的行或画面已变化。");
+        if (rowsAdvanced == 2 && scroll.Proof == RowShiftProof.TwoRows
+            && CanRecoverOverlap(scannedLogicalRows, visibleTopLogicalRow, maxVisibleTop, totalRows)
+            && scroll.AfterRows is { } confirmedRows)
+        {
+            // The recovered shift also requires a delayed sample before updating coverage.
+            var generation = window.CaptureGeneration;
+            await window.DelayAsync(Math.Max(60, profile.LoadPollMs), token);
+            if (!SameViewport(confirmedRows, CaptureRowSignatures(window, rowSignatureRects))
+                || generation != window.CaptureGeneration)
+                throw NavigationFailure("滚动后列表位置再次变化，已保留已识别的驱动盘。");
+            token.ThrowIfCancellationRequested();
+            positions?.RecoverTwoRows(visibleTopLogicalRow);
+            scanLog.WriteEvent("OVERLAP_SCROLL_TWO_ROW_COVERAGE_ACCEPTED",
+                $"fromTop={visibleTopLogicalRow}, toTop={visibleTopLogicalRow + 2}, firstPending={visibleTopLogicalRow + 3}, coveredThrough={visibleTopLogicalRow + 2}");
+        }
+        else if (rowsAdvanced == 1)
+            positions?.Advance(visibleTopLogicalRow, rowsAdvanced,
+                scroll.Proof is RowShiftProof.Anchor or RowShiftProof.Overlap);
+        else
+            throw NavigationFailure("无法确认滚动后所有待扫描行仍在画面内。", scroll.DiagnosticDetails);
+
+        return Math.Min(maxVisibleTop, visibleTopLogicalRow + rowsAdvanced);
     }
 
     private static async Task ProduceCapturesSafeBandViewportAsync(
@@ -2613,15 +2694,31 @@ public sealed partial class ScanController
         return signatures;
     }
 
+    // Environment.TickCount64 may report the same value for successive presents.
+    // Keep the production wait clock untouched and timestamp observations separately.
+    private static long FrameMilliseconds(IPanelWindow window) => window is INavigationWindow nav
+        ? (long)(nav.Timestamp * (1000d / Stopwatch.Frequency)) : window.ActiveMilliseconds;
+
     private static ViewportSignatures CaptureViewportSignatures(IPanelWindow window, Rectangle listGridRect, IReadOnlyList<Rectangle> rowSignatureRects,
-        ScanProfile? anchorProfile = null, int? anchorColumn = null, bool staticSample = false)
+        ScanProfile? anchorProfile = null, int? anchorColumn = null, bool staticSample = false
+#if SCANNER_202_OBSERVE
+        , ObservedScroll202? observe = null, bool release = false, bool moving = false
+#else
+        , bool measureGrid = false, bool moving = false
+#endif
+        )
     {
         var bounds = anchorProfile is null ? listGridRect : Rectangle.Intersect(Rectangle.Inflate(listGridRect,
             Math.Max(1, (int)Math.Ceiling(anchorProfile.VisualProbes.SelectionAnchor.CaptureInflatePixels * window.ClientScreenRect.Width / 1920.0)), 0), window.ClientScreenRect);
+#if !SCANNER_202_OBSERVE
+        // A temporary static GDI fallback has no DXGI sequence. Never arm a
+        // grid gesture on that image and then compare it to a DXGI release.
+        if (measureGrid) staticSample = false;
+#endif
         using var image = staticSample ? window.CaptureStaticFrame(bounds) : window.CaptureFrame(bounds);
         var rows = ReadRowSignatures(image, bounds, rowSignatureRects);
         var geometry = anchorProfile is null ? default : SelectionAnchorGeometry.FromProfile(anchorProfile, window.ClientScreenRect, bounds);
-        return new ViewportSignatures(
+        var view = new ViewportSignatures(
             CreateSignature(image, new Rectangle(listGridRect.X - bounds.X, listGridRect.Y - bounds.Y, listGridRect.Width, listGridRect.Height)),
             rows,
             anchorProfile is null ? null : SelectionAnchorDetector.FindUnique(image,
@@ -2630,6 +2727,21 @@ public sealed partial class ScanController
                 geometry, listGridRect.X - bounds.X, listGridRect.Width),
             image.IsNewFrame,
             image.FrameSequence);
+#if SCANNER_202_OBSERVE
+        if (observe != null && anchorProfile != null)
+            observe.Snapshot(image, geometry, anchorProfile.VisualProbes.SelectionAnchor,
+                anchorColumn ?? view.Anchor?.Column, release, window.CaptureGeneration, FrameMilliseconds(window), moving);
+#else
+        if (measureGrid && image.IsNewFrame && anchorProfile != null &&
+            (anchorColumn ?? view.Anchor?.Column) is int column)
+        {
+            long ms = FrameMilliseconds(window);
+            view = view with { Measurement = NavigationVision202.Measure(image, geometry, column,
+                anchorProfile.VisualProbes.SelectionAnchor, image.FrameSequence == 0 ? ms + 1 : image.FrameSequence,
+                window.CaptureGeneration, ms, moving, view.Anchor) with { Backend = image.BackendName } };
+        }
+#endif
+        return view;
     }
 
     private static RowScrollVerification VerifyOneRowDown(IReadOnlyList<RowVisualSignature> beforeRows, IReadOnlyList<RowVisualSignature> afterRows)
@@ -3984,6 +4096,9 @@ public sealed partial class ScanController
         public PanelObservation201Sink? Observe201 { get; set; }
         public NavigationObservation201Sink? NavObserve201 { get; set; }
 #endif
+#if SCANNER_202_OBSERVE
+        public NavigationObservation202Sink? NavObserve202 { get; set; }
+#endif
     }
 
     private static bool NeedsNormalizedOcrRetry(IReadOnlyList<OcrResult> ocr)
@@ -4250,7 +4365,7 @@ public sealed partial class ScanController
         int Margin,
         bool FullScan);
 
-    internal sealed class ScanLog : IDisposable
+    internal sealed partial class ScanLog : IDisposable
     {
         private readonly object _sync = new();
         private readonly StreamWriter _writer;
@@ -4276,7 +4391,7 @@ public sealed partial class ScanController
             catch (Exception ex) { WriteEvent("NAVIGATION_FAILURE_FRAME_UNAVAILABLE", $"reason={ex.GetType().Name}"); }
         }
 
-        public bool SaveListSnapshot(GameWindow window, Rectangle grid, string name, bool logAnchorEvent = true)
+        public bool SaveListSnapshot(INavigationWindow window, Rectangle grid, string name, bool logAnchorEvent = true)
         {
             try
             {
@@ -4321,6 +4436,9 @@ public sealed partial class ScanController
         {
             _writer.Flush();
             _writer.Dispose();
+#if SCANNER_202_OBSERVE
+            WriteAlignmentReport();
+#endif
         }
     }
 
@@ -4552,7 +4670,10 @@ public sealed partial class ScanController
         byte[]? Text = null, int Generation = -1);
 
     private readonly record struct ViewportSignatures(ImageSignature Grid, RowVisualSignature[] Rows, SelectionAnchorObservation? Anchor = null,
-        RowVisualSignature[]? AnchorRows = null, bool IsNewFrame = true, long FrameSequence = 0);
+        RowVisualSignature[]? AnchorRows = null, bool IsNewFrame = true, long FrameSequence = 0)
+    {
+        public NavigationVision202.Frame? Measurement { get; init; }
+    }
 
     private readonly record struct SafeBandMoveResult(int VisibleTopLogicalRow, bool Scrolled);
 
@@ -4569,15 +4690,18 @@ public sealed partial class ScanController
         bool IsNewFrame = true,
         long FrameSequence = 0, bool SameFrame = false);
 
-    private static ScrollbarThumbProbe CaptureScrollbarThumbProbe(IPanelWindow window, ScanProfile profile, long viewportSequence = 0, int generation = -1)
+    private static Rectangle ScrollbarProbeBounds(IPanelWindow window, ScanProfile profile)
     {
         var top = window.ToScreenPoint(profile.Point("scrollBarTop"));
         var bottom = window.ToScreenPoint(profile.Point("scrollBarBottom"));
+        return new Rectangle(top.X - 2, Math.Min(top.Y, bottom.Y), 5, Math.Abs(top.Y - bottom.Y) + 1);
+    }
+
+    private static ScrollbarThumbProbe CaptureScrollbarThumbProbe(IPanelWindow window, ScanProfile profile, long viewportSequence = 0, int generation = -1)
+    {
+        var bounds = ScrollbarProbeBounds(window, profile);
         var expected = profile.Color("scrollBar");
         var tolerance = Math.Max(0, profile.ColorTolerance);
-        var minY = Math.Min(top.Y, bottom.Y);
-        var maxY = Math.Max(top.Y, bottom.Y);
-        var bounds = new Rectangle(top.X - 2, minY, 5, Math.Max(1, maxY - minY + 1));
         var crop = window.CropCurrent(bounds, viewportSequence, generation);
         using var image = crop ?? window.CaptureStaticFrame(bounds);
         // A matched crop can only confirm the corresponding fresh viewport once.
@@ -4587,7 +4711,7 @@ public sealed partial class ScanController
     }
 
     internal static ScrollbarThumbProbe ReadScrollbarThumb(CapturedFrame image, Rectangle bounds,
-        Color expected, int tolerance, bool fresh)
+        Color expected, int tolerance, bool fresh, Point imageOffset = default)
     {
         // Run markers refer to pixels in the crop. Screen Y may legitimately be -1.
         int bestStart = -1, bestEnd = -1;
@@ -4628,7 +4752,7 @@ public sealed partial class ScanController
             var matched = false;
             for (var localX = 0; localX < bounds.Width; localX++)
             {
-                if (image.GetPixel(localX, localY).IsCloseTo(expected, tolerance))
+                if (image.GetPixel(imageOffset.X + localX, imageOffset.Y + localY).IsCloseTo(expected, tolerance))
                 {
                     matched = true;
                     currentXCounts[localX]++;
@@ -4645,7 +4769,7 @@ public sealed partial class ScanController
             }
         }
 
-        CompleteRun(image.Height - 1);
+        CompleteRun(bounds.Height - 1);
         return bestStart < 0
             ? new ScrollbarThumbProbe(false, 0, 0, 0, 0, fresh, image.FrameSequence)
             : new ScrollbarThumbProbe(true, bounds.Top + bestStart, bounds.Top + bestEnd, bestCenterX,
@@ -4656,7 +4780,7 @@ public sealed partial class ScanController
         before.Found && after.Found ? after.CenterY - before.CenterY : null;
 
     private static double ScrollbarPixelsPerLogicalRow(
-        GameWindow window,
+        IPanelWindow window,
         ScanProfile profile,
         ScrollbarThumbProbe thumb,
         int maxVisibleTop)
