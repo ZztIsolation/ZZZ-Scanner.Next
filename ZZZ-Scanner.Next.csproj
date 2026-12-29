@@ -10,10 +10,32 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
-    <Version>2.0.1</Version>
-    <AssemblyVersion>2.0.1.0</AssemblyVersion>
-    <FileVersion>2.0.1.0</FileVersion>
+    <Version>2.0.2</Version>
+    <AssemblyVersion>2.0.2.0</AssemblyVersion>
+    <FileVersion>2.0.2.0</FileVersion>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Scanner202Observe)' == 'true'">
+    <DefineConstants>$(DefineConstants);SCANNER_202_OBSERVE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Scanner202Trial)' == 'true'">
+    <DefineConstants>$(DefineConstants);SCANNER_202_TRIAL</DefineConstants>
+    <Version>2.0.2-trial</Version>
+  </PropertyGroup>
+  <!-- Command-line DefineConstants can replace, rather than extend, project constants. -->
+  <Target Name="CheckScannerBuildMode" BeforeTargets="PrepareForBuild;PrepareForPublish;CoreCompile">
+    <PropertyGroup>
+      <_Trial>$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '(^|[;,\s])SCANNER_202_TRIAL($|[;,\s])'))</_Trial>
+      <_Observe>$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '(^|[;,\s])SCANNER_202_OBSERVE($|[;,\s])'))</_Observe>
+      <_LegacyObserve>$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '(^|[;,\s])SCANNER_201_OBSERVE($|[;,\s])'))</_LegacyObserve>
+    </PropertyGroup>
+    <Error Condition="('$(Scanner202Trial)' == 'true') != ('$(_Trial)' == 'true') Or ('$(Scanner202Observe)' == 'true') != ('$(_Observe)' == 'true') Or ('$(Scanner201Observe)' == 'true') != ('$(_LegacyObserve)' == 'true')" Text="Scanner build flags and DefineConstants disagree." />
+    <Error Condition="('$(_Trial)' == 'true' And ('$(_Observe)' == 'true' Or '$(_LegacyObserve)' == 'true')) Or ('$(_Observe)' == 'true' And '$(_LegacyObserve)' == 'true')" Text="Trial and observation builds are mutually exclusive." />
+    <Error Condition="('$(_Trial)' == 'true' Or '$(_Observe)' == 'true') And ('$(UseArtifactsOutput)' != 'true' Or '$(ArtifactsPath)' == '')" Text="Use a separate ArtifactsPath and UseArtifactsOutput=true for experimental builds." />
+  </Target>
+  <Target Name="Reject202ObservationPublish" BeforeTargets="PrepareForPublish" Condition="'$(Scanner202Observe)' == 'true' Or '$(Scanner202Trial)' == 'true' Or '$(Scanner201Observe)' == 'true'">
+    <Error Text="Trial and observation builds cannot be published." />
+  </Target>
 
   <PropertyGroup Condition="'$(Scanner201Observe)' == 'true'">
     <DefineConstants>$(DefineConstants);SCANNER_201_OBSERVE</DefineConstants>

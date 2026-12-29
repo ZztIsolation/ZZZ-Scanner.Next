@@ -19,6 +19,7 @@ public sealed partial class ScanController
         private RowVisualSignature[]? bottomSample;
         private int top;
         private int sameFrameChecks, adjacentChecks;
+        internal bool GridNavigation { get; init; }
 
         internal ViewportContinuity(IPanelWindow window, ScanProfile profile, ScanLog log, int? expectedCount)
         {
@@ -37,7 +38,7 @@ public sealed partial class ScanController
             rows = confirmed;
             bottomGeneration = -1;
             bottomSample = null;
-            if (!shortPage && !track.Found)
+            if (!shortPage && !track.Found && !GridNavigation)
             {
                 // A single missing release sample must not turn off tracking.
                 var a = CaptureScrollbarThumbProbe(window, profile);
@@ -125,7 +126,8 @@ public sealed partial class ScanController
 
         // Only after an independent no-move proof at the exact track end.
         // A quantized or uncalibrated scrollbar cannot corroborate the rows.
-        internal void BeginTailCheck(ScrollbarThumbProbe release, double measuredPitch)
+        internal void BeginTailCheck(ScrollbarThumbProbe release, double measuredPitch,
+            RowVisualSignature[]? verifiedRelease = null)
         {
             bottomSample = null;
             bottomGeneration = measuredPitch >= 3 && !fineTrack && thumb.Found &&
@@ -133,6 +135,11 @@ public sealed partial class ScanController
                 ObservedInventory.AtTrackEnd(release.Found, release.StartY, release.EndY,
                     window.ToScreenPoint(profile.Point("scrollBarBottom")).Y)
                 ? window.CaptureGeneration : -1;
+            // Retain the independently verified bottom view before moving the pointer.
+            // Never seed this reference from an image that failed continuity.
+            if (bottomGeneration >= 0 && verifiedRelease != null &&
+                Matches(top, top, rows, verifiedRelease, thumb, release))
+                bottomSample = verifiedRelease;
         }
 
         private bool MatchesBottom(RowVisualSignature[] observed)
@@ -145,12 +152,49 @@ public sealed partial class ScanController
             return true;
         }
 
-        private bool ResumeMatches() => Matches(top, top, rows, CaptureRowSignatures(window, rects), thumb,
-            CaptureScrollbarThumbProbe(window, profile));
+        // A stationary viewport and a commanded scroll are different questions.
+        // Never infer a row from the thumb. While stationary, a translation of
+        // both ends contradicts "same view" even if repeated rows look alike.
+        private bool GridMatches(int logicalTop, RowVisualSignature[] current, ScrollbarThumbProbe track) =>
+            top > 0 && top == logicalTop && rows.Length == 4 && ComparableRows(rows, current)
+            && SameViewport(rows, current) && (!thumb.Found || !track.Found ||
+                !((track.StartY > thumb.StartY + 1 && track.EndY > thumb.EndY + 1) ||
+                  (track.StartY < thumb.StartY - 1 && track.EndY < thumb.EndY - 1)));
+
+        // When the original frame is unavailable, acquire the grid and track
+        // together. Mixing two presents can create a false conflict.
+        private (RowVisualSignature[] Rows, ScrollbarThumbProbe Thumb) ReadGridFrame(long sequence = 0, int generation = -1)
+        {
+            var strip = ScrollbarProbeBounds(window, profile);
+            var bounds = Rectangle.Union(Rectangle.Union(rects[0], rects[^1]), strip);
+            var crop = sequence > 0 ? window.CropCurrent(bounds, sequence, generation) : null;
+            using var image = crop ?? window.CaptureStaticFrame(bounds);
+            var track = ReadScrollbarThumb(image, strip, profile.Color("scrollBar"), Math.Max(0, profile.ColorTolerance),
+                image.IsNewFrame || crop != null, new Point(strip.Left - bounds.Left, strip.Top - bounds.Top));
+            return (ReadRowSignatures(image, bounds, rects), track with { SameFrame = crop != null });
+        }
+
+        private bool ResumeMatches()
+        {
+            if (!GridNavigation)
+                return Matches(top, top, rows, CaptureRowSignatures(window, rects), thumb, CaptureScrollbarThumbProbe(window, profile));
+            var (current, track) = ReadGridFrame();
+            return ThumbMatches(thumb, track) && GridMatches(top, current, track);
+        }
 
         internal async ValueTask<bool> StillCurrentAsync(long sequence, int generation, CancellationToken token,
             string source = "cell")
         {
+            if (GridNavigation)
+            {
+                if (generation != window.CaptureGeneration) return false;
+                var (current, track) = ReadGridFrame(sequence, generation);
+                if (track.SameFrame) sameFrameChecks++;
+                else adjacentChecks++;
+                if (GridMatches(top, current, track) && generation == window.CaptureGeneration) return true;
+                await CheckAsync(top, current, source, token, track);
+                return false;
+            }
             if (!thumb.Found) return generation == window.CaptureGeneration;
             var sample = CaptureScrollbarThumbProbe(window, profile, sequence, generation);
             if (sample.SameFrame) sameFrameChecks++;
@@ -172,11 +216,15 @@ public sealed partial class ScanController
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 token.ThrowIfCancellationRequested();
-                if (attempt > 0) await Task.Delay(45, token);
+                if (attempt > 0) await window.DelayAsync(45, token);
                 int epoch = window.CaptureGeneration;
+                if (GridNavigation && sample == null && track == null)
+                    (sample, track) = ReadGridFrame();
                 var observed = sample ?? CaptureRowSignatures(window, rects);
-                var current = track ?? CaptureScrollbarThumbProbe(window, profile);
-                bool match = epoch == window.CaptureGeneration && Matches(top, logicalTop, rows, observed, thumb, current);
+                var current = track ?? (GridNavigation && bottomGeneration < 0 && !thumb.Found
+                    ? default : CaptureScrollbarThumbProbe(window, profile));
+                bool match = epoch == window.CaptureGeneration && (GridNavigation && bottomGeneration < 0
+                    ? GridMatches(logicalTop, observed, current) : Matches(top, logicalTop, rows, observed, thumb, current));
                 if (bottomGeneration == epoch && epoch == window.CaptureGeneration && logicalTop == top &&
                     current.Found && current.StartY == thumb.StartY && current.EndY == thumb.EndY)
                 {

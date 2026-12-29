@@ -871,8 +871,9 @@ internal readonly record struct RowScrollObservation(
     int? ScrollbarPixelDelta = null,
     int? AnchorRowsAdvanced = null,
     bool IsNewFrame = true,
-    bool CaptureInterrupted = false)
+    bool CaptureInterrupted = false, bool GridTracking = false)
 {
+    public bool AtOrigin => GridTracking ? AnchorRowsAdvanced == 0 : ScrollbarPixelDelta == 0;
     public bool Stable => !CaptureInterrupted && FrameDistance <= RowScrollCoordinator.StableFrameTolerance;
     public bool ConfirmedZeroMovement => IsNewFrame
         && Stable
@@ -1125,7 +1126,7 @@ internal static class RowScrollCoordinator
                         consecutiveDecision = null;
                         consecutiveFrames = 0;
                         consecutiveStableNoMove++;
-                        if (lastObservation.FrameDistance > 0 && lastObservation.ScrollbarPixelDelta == 0)
+                        if (lastObservation.FrameDistance > 0 && lastObservation.AtOrigin)
                         {
                             responsiveSamples++;
                             lastResponseMs = elapsed;
@@ -1157,7 +1158,7 @@ internal static class RowScrollCoordinator
 
                 var retryProven = quietWindowMs == 0 || (elapsed >= quietWindowMs
                     && responsiveSamples >= 2 && lastResponseMs >= elapsed - 350
-                    && lastObservation.ScrollbarPixelDelta == 0);
+                    && lastObservation.AtOrigin);
                 // At the end of the track the list stretches and springs back. A return
                 // to the original anchor and thumb is not permission for another tick.
                 if (endProbe && maximumTicks == 1 && consecutiveStableNoMove >= 3

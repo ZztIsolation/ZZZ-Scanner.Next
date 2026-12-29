@@ -1,5 +1,5 @@
-// Opt-in live mouse input. Run via Probe-RcProcesses.ps1 with -ReleaseDir (1.0.54),
-// -LiveUpgradeDir (2.0.1), -ExpectedExportPath (same inventory) and -Calculator.
+// Opt-in live mouse input. Run via Probe-RcProcesses.ps1 with -ReleaseDir (old),
+// -LiveUpgradeDir (new), -ExpectedExportPath (same inventory) and -Calculator.
 // All deletion checks target synthetic owners in a disposable Chromium context.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
@@ -8,16 +8,18 @@ import path from 'node:path'
 import {isDeepStrictEqual} from 'node:util'
 import {openIsolated} from './probe-rc-browser.mjs'
 
-const [base, calculator, dir, candidate, expectedPath] = process.argv.slice(2)
+const [base, calculator, dir, upgradeManifest, expectedPath] = process.argv.slice(2)
+const candidate = path.dirname(upgradeManifest)
 const read = file => JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''))
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/)
 assert.equal(fs.readFileSync(path.join(dir,'address.txt'),'utf8'), base)
 const manifestPath = path.join(dir,'manifest.json')
 const old = read(manifestPath)
-const next = read(path.join(candidate,'scanner-manifest-2.0.1.json'))
-assert.equal(old.scannerVersion,'1.0.54')
-assert.equal(next.scannerVersion,'2.0.1')
+const next = read(upgradeManifest)
+assert.equal(path.basename(upgradeManifest), 'scanner-manifest-'+next.scannerVersion+'.json')
+assert.equal(next.scannerVersion, {'1.0.54':'2.0.1','2.0.1':'2.0.2'}[old.scannerVersion])
+assert.ok(next.scannerVersion)
 assert.equal(next.schemaVersion,3)
 assert.deepEqual(next.packages.map(p=>p.id).sort(),['win-x64-fdd','win-x64-self-contained'])
 const expected = read(expectedPath)

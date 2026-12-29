@@ -11,7 +11,12 @@ function Get-RcEvidenceVersion([string[]]$Lines) {
         if ($stamp -cmatch ('\A(?:' + $rules.($names[$i]) + ')\z')) { $level = $i; break }
     }
     if ($level -lt 0) { throw '无法识别候选版本。' }
-    [pscustomobject]@{ Stamp=$stamp; Coverage=$level -ge 4; Returns=$level -ge 5; LevelPosition=$level -ge 6; Viewport=$level -ge 7; VerifiedTwoRow=$level -ge 8; EarlyPanel=$level -ge 9 }
+    [pscustomobject]@{
+        Stamp=$stamp; Coverage=$level -ge 4; Returns=$level -ge 5; LevelPosition=$level -ge 6
+        Viewport=$level -ge 7; VerifiedTwoRow=$level -ge 8; EarlyPanel=$level -ge 9
+        Grid=$stamp -cin '2.0.2','2.0.2-grid-trial'
+        GridTrial=$stamp -ceq '2.0.2-grid-trial'
+    }
 }
 
 # Historical exit.json pins only the DLL hash. Bind the event to the actual
@@ -32,6 +37,99 @@ function Get-RcProducerStamp([string]$Path) {
     } finally { $stream.Dispose() }
     if (@($labels).Count -ne 1) { throw '候选 DLL 版本标识不可确认。' }
     return $labels
+}
+
+function Get-RcGridPairs($Version, $ExitRecord, [string[]]$Lines, [bool]$EmptyInventory) {
+    $modes = @($Lines -match ' GRID_MODE:')
+    if (!$Version.Grid -or $EmptyInventory) {
+        # Empty inventories finish before the overlap traversal is started.
+        if ($modes.Count) { throw '当前路线不应出现网格模式。' }
+        return $false
+    }
+    $setting = $ExitRecord.PSObject.Properties['gridPairs']
+    if (!$setting -or $setting.Value -isnot [bool] -or (!$Version.GridTrial -and !$setting.Value) -or
+        $modes.Count -ne 1 -or $modes[0] -cnotmatch " GRID_MODE: pairs=$($setting.Value)$") {
+        throw '网格模式缺失、重复或双行启用状态不符。'
+    }
+    return $setting.Value
+}
+
+function Assert-RcNavigationObservation([string]$Mode, [string]$Stamp, [string]$Dir, [string[]]$Lines, $Summary, [int]$Total) {
+    $file = Join-Path $Dir 'navigation-202-shadow.json'
+    $alignment = Join-Path $Dir 'navigation-202.alignment.json'
+    if ($Mode -ceq 'off') {
+        if ((Test-Path $file) -or (Test-Path $alignment)) { throw '关闭观察时仍产生报告。' }
+        return
+    }
+    $report = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+    if ($Mode -cnotin 'legacy','shadow' -or $report.mode -cne $Mode -or $report.buildStamp -cne $Stamp -or
+        $report.status -cne $Summary.status -or $report.complete -isnot [bool] -or $report.scrolls -isnot [array] -or
+        $report.byteLimit -isnot [long] -or $report.byteLimit -le 0 -or $report.peakBytes -isnot [long] -or
+        $report.peakBytes -lt 0 -or $report.peakBytes -gt $report.byteLimit) { throw '观察报告标识错误或有观测丢失。' }
+    foreach ($key in 'errors','droppedMeasurements','droppedScrolls','droppedSamples') {
+        if ($report.$key -isnot [long] -or $report.$key -ne 0) { throw '观察报告标识错误或有观测丢失。' }
+    }
+    $commits = @($Lines -cmatch ' OVERLAP_SCROLL_ACCEPTED:')
+    $starts = @($Lines -cmatch ' ROW_SCROLL_START:')
+    if ($starts.Count -ne $report.scrolls.Count) { throw '滚动起点与报告条数不符。' }
+    # C4 sets complete=false for an empty trace. The queue limit counts matches,
+    # while a filtered scan can visit many more slots. A short page can use row 4.
+    if (!$report.scrolls.Count) {
+        if (($Summary.Visited -gt 27 -and $Total -gt 36) -or $report.complete -or
+            $null -ne $report.firstFork -or $report.comparisons -isnot [pscustomobject] -or
+            @($report.comparisons.PSObject.Properties).Count -or $report.peakBytes -ne 0 -or
+            $report.copyMs -ne 0 -or $report.workerMs -ne 0 -or
+            $report.elapsedMs -isnot [long] -or $report.elapsedMs -lt $Summary.elapsedMs -or
+            $report.maxPending -isnot [long] -or $report.maxPending -le 0 -or
+            $report.sampleLimit -isnot [long] -or $report.sampleLimit -le 0 -or
+            ($report.resolveMs -isnot [long] -and $report.resolveMs -isnot [double]) -or $report.resolveMs -lt 0 -or
+            $Lines -match ' (ROW_SCROLL_|OVERLAP_SCROLL_|WHEEL_ANCHOR_|VIEWPORT_WAIT_ALIGNMENT:|VIEWPORT_ALIGNED:)' -or
+            (Test-Path -LiteralPath $alignment)) { throw '零滚动报告与访问范围或滚动证据不符。' }
+    } elseif (!$report.complete -or ($Summary.terminationCode -ceq 'item_limit_reached' -and $Summary.Visited -le 27)) {
+        throw '滚动范围异常或报告不完整。'
+    }
+    $k = 0
+    $fork = $null
+    $ordinal = 0
+    foreach ($s in $report.scrolls) {
+        $ordinal++
+        if ($s.Ordinal -ne $ordinal -or !$s.Valid -or !$s.Completed -or $s.DroppedSamples -or
+            $starts[$ordinal-1] -cnotmatch "fromTop=$($s.FromTop), toTop=$($s.FromTop+$s.RequestedRows)," -or
+            ($Mode -ceq 'legacy' -and $s.Comparison -cne 'legacy_only') -or
+            ($Mode -ceq 'shadow' -and $s.Comparison -ceq 'legacy_only') -or
+            (($null -ne $fork) -ne ($s.Comparison -ceq 'after_fork'))) { throw "滚动 $ordinal 无法配对。" }
+        if ($Mode -ceq 'legacy' -or $null -ne $fork) {
+            if (@($s.Samples | Where-Object { $null -ne $_.Shadow }).Count) { throw '分叉后或旧模式中仍有新判断。' }
+        } elseif ($s.Comparison -ceq 'both_accepted') {
+            $idx = $s.DecisionIndex
+            if ($idx -isnot [long] -or $idx -lt 1 -or $idx -ne $s.Samples.Count-1 -or $s.ForkReason -or
+                $s.ActualRows -notin 1,2 -or $s.ActualTop -ne $s.FromTop+$s.ActualRows -or
+                $s.FirstPendingRow -le $s.ActualTop) { throw '错误的通过位置。' }
+            $samples = @($s.Samples | Where-Object Phase -eq Release | Select-Object -Last 2)
+            if ($samples.Count -ne 2 -or $samples[0].Shadow.Action -cne 'Observe' -or
+                $samples[1].Shadow.Action -cne 'Commit' -or $samples[1].Shadow.Rows -ne $s.ActualRows -or
+                $samples[1].TimeMs -le $samples[0].TimeMs -or
+                ($samples[1].FrameSequence -ne 0 -and $samples[1].FrameSequence -le $samples[0].FrameSequence)) {
+                throw '缺少两次独立的位置确认。'
+            }
+            foreach ($sample in $samples) {
+                if (!$sample.Fresh -or !$sample.Stable -or $sample.Generation -ne $s.Generation -or
+                    $sample.AnchorColumn -ne $s.BeforeColumn -or $sample.AnchorRow -ne $s.BeforeRow-$s.ActualRows -or
+                    $sample.Shadow.Candidate -cne @('','OneRow','TwoRows')[$s.ActualRows]) { throw '网格与选中位置不符。' }
+            }
+        } elseif (!$s.ForkReason) { throw '分歧缺少原因。' }
+        if ($s.ForkReason) { $fork = $ordinal }
+        if ($s.LegacyOutcome -ceq 'committed') {
+            if ($k -ge $commits.Count -or $commits[$k] -cnotmatch "fromTop=$($s.FromTop), toTop=$($s.ActualTop), rowsAdvanced=$($s.ActualRows)," -or
+                !@($s.Inputs | Where-Object Sent).Count) { throw "滚动 $ordinal 与实际提交不符。" }
+            $k++
+        }
+    }
+    if ($k -ne $commits.Count -or $fork -ne $report.firstFork) { throw '提交总数或首处分歧不符。' }
+    if (Test-Path $alignment) {
+        $a = Get-Content -LiteralPath $alignment -Raw | ConvertFrom-Json
+        if ($a.Candidate -cne $Stamp -or !$a.Complete -or $a.Dropped -ne 0) { throw '对齐报告不完整。' }
+    } elseif ($Lines -match ' VIEWPORT_WAIT_ALIGNMENT:') { throw '缺少对齐报告。' }
 }
 
 function Get-RcMeasurement([string[]]$Lines, $Summary, [string]$Requested, [bool]$Normal) {

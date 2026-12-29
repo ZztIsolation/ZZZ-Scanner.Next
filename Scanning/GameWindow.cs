@@ -4,7 +4,7 @@ using ZZZScannerNext.Interop;
 
 namespace ZZZScannerNext.Scanning;
 
-public sealed class GameWindow : IDisposable, IPanelWindow
+public sealed class GameWindow : IDisposable, INavigationWindow
 {
     private readonly IntPtr _handle;
     private readonly CaptureSourceCoordinator _captureSource = new(new GdiCaptureSource());
@@ -366,6 +366,11 @@ public sealed class GameWindow : IDisposable, IPanelWindow
         _cursor = point;
     }
 
+    LeftClickRecord? INavigationWindow.LastLeftClick => LastLeftClick;
+    long INavigationWindow.WheelEpoch => WheelEpoch;
+    string INavigationWindow.LastCaptureDiagnostic => LastCaptureDiagnostic;
+    ScrollRecovery INavigationWindow.ScrollRecovery => ScrollRecovery;
+    bool INavigationWindow.TryMouseWheel(int delta, Func<bool>? validate) => TryMouseWheel(delta, validate);
     long IPanelWindow.ActiveMilliseconds => ActiveMilliseconds;
     double IPanelWindow.AcquireMilliseconds => AcquireMilliseconds;
     int IPanelWindow.CaptureGeneration => CaptureGeneration;

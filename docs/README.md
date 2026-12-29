@@ -4,7 +4,8 @@ ZZZ Scanner Next 是旧版命令行扫描器的独立重写版，目标是做成
 
 ## 开发计划
 
-- [2.0.1 扫描提速计划](design/2.0.1/README.md) · [定点修复与交付计划](design/2.0.1/plan.md#s3) · [复测与验收](design/2.0.1/verification.md#matrix) · [待解决问题](design/2.0.1/issues.md#open) · [2.0.2 延后规划](design/2.0.1/plan.md#backlog-202)
+- [2.0.2 仓库导航重构](design/2.0.2/README.md)（[本地候选验收](design/2.0.2/verification.md#close01)） · [调研与证据](design/2.0.2/research.md) · [架构](design/2.0.2/architecture.md) · [分阶段实施](design/2.0.2/plan.md) · [验收矩阵](design/2.0.2/verification.md) · [执行手册](design/2.0.2/runbook.md) · [问题与取舍](design/2.0.2/issues.md)
+- [2.0.1 扫描提速计划](design/2.0.1/README.md) · [定点修复与交付计划](design/2.0.1/plan.md#s3) · [复测与验收](design/2.0.1/verification.md#matrix) · [待解决问题](design/2.0.1/issues.md#open) · [移交 2.0.2 的事项](design/2.0.2/issues.md#carry)
 
 ## 当前能力
 

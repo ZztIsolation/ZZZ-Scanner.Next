@@ -19,6 +19,18 @@ internal static partial class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--navigation-replay-202", var replayOutput])
+            return await NavigationReplay202.Run(replayOutput);
+        if (args is ["--navigation-decision-202", var decisionOutput])
+            return NavigationDecisionReplay202.Run(decisionOutput);
+#if SCANNER_202_OBSERVE
+        if (args is ["--navigation-shadow-202", var shadowOutput])
+            return await NavigationShadowReplay202.Run(shadowOutput);
+        if (args is ["--navigation-vision-202", var inputRoot, var index, var report])
+            return VisionReplay202.Run(inputRoot, index, report);
+#endif
+        if (args.Length > 0 && args[0].StartsWith("--navigation-", StringComparison.Ordinal))
+            return 2;
         if (args.Length > 0 && args[0].StartsWith("--probe-rc-", StringComparison.Ordinal))
         {
             if (args.Length != 1) return 2;
@@ -215,6 +227,32 @@ internal static partial class Program
         tests.AddRange(Rc32ATests());
         tests.AddRange(Rc32CTests());
         tests.AddRange(Rc32DTests());
+        tests.Add(("C1 offline navigation replay", async () =>
+        {
+            string path = Path.Combine(Path.GetTempPath(), "scanner-c1-" + Guid.NewGuid().ToString("N"));
+            AssertEqual(0, await NavigationReplay202.Run(path));
+            Directory.Delete(path, recursive: true);
+        }));
+        tests.Add(("C6/C7 inventory coverage and terminal authorization", () =>
+        {
+            NavigationCoverageReplay202.Run();
+            return Task.CompletedTask;
+        }));
+        tests.Add(("C3 sequential navigation decisions", () =>
+        {
+            string path = Path.Combine(Path.GetTempPath(), "scanner-c3-" + Guid.NewGuid().ToString("N"));
+            AssertEqual(0, NavigationDecisionReplay202.Run(path));
+            Directory.Delete(path, recursive: true);
+            return Task.CompletedTask;
+        }));
+#if SCANNER_202_OBSERVE
+        tests.Add(("C4 shadow observation", async () =>
+        {
+            string path = Path.Combine(Path.GetTempPath(), "scanner-c4-" + Guid.NewGuid().ToString("N"));
+            AssertEqual(0, await NavigationShadowReplay202.Run(path));
+            Directory.Delete(path, recursive: true);
+        }));
+#endif
         tests.AddRange(Rc32ETests());
         tests.AddRange(M3FastWinTests201());
         tests.AddRange(S12ProductionTests201());

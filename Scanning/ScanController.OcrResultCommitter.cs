@@ -52,6 +52,11 @@ public sealed partial class ScanController
         }
         public bool StopOcr => UserCancellation.IsCancellationRequested || Volatile.Read(ref StopAfterIndex) > 0;
         public bool CoversCount(int? expected) => expected is > 0 && Visited == expected && Visited == Queued + Filtered;
+#if SCANNER_202_TRIAL
+        public bool HasVerifiedCoverage => false;
+#else
+        public bool HasVerifiedCoverage => Inventory.Confirmed == Visited && Visited == Queued + Filtered;
+#endif
         public int Visited;
         public int Queued;
         public int Completed;

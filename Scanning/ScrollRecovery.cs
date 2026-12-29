@@ -92,6 +92,20 @@ internal static class FixedTwoRowScrollPolicy
 
     internal static int DetentsForTick(bool requestTwoRows, int tick) =>
         requestTwoRows && tick == 1 ? TwoRowDetentCount : 1;
+
+    // Only used after the move has been confirmed. The first released frame
+    // may still differ from the last moving frame even at the expected slot.
+    internal static bool NeedsCooldown(int tick, bool requestedPair, int advanced,
+        int required, int samples, bool settlingAtTarget) =>
+        tick != 1 || advanced != (requestedPair ? 2 : 1) ||
+        samples > required + (settlingAtTarget ? 1 : 0);
+
+    // A header estimate can restrict a speed-up. It never grants tail access.
+    internal static bool CanRequestGridPair(bool reachable, bool environmentEligible,
+        bool endProbe, ScanPace pace, int top, int? estimate, int stableSteps, int? selectedRow) =>
+        reachable && environmentEligible && !endProbe && pace == ScanPace.Normal &&
+        top >= MinTopRowForTwoRow && stableSteps >= MinTopRowForTwoRow - 1 && selectedRow == 3 &&
+        estimate is > 0 && (estimate.Value - 1) / 9 + 1 - 3 - top >= MinRowsMarginToBottom;
 }
 
 // Per-window history only. Deadlines affect slow observations, never the earliest acceptance.
@@ -176,6 +190,14 @@ internal sealed class OvershootRecovery
     private int matches;
     private bool contradicted;
 
+    internal static bool OverlapMatches(RowVisualSignature[] before, RowVisualSignature[] after) =>
+        before.Length == 4 && after.Length == 4 &&
+        before[2].NormalizedLuminance.Length > 0 && before[3].NormalizedLuminance.Length > 0 &&
+        before[2].NormalizedLuminance.Length == after[0].NormalizedLuminance.Length &&
+        before[3].NormalizedLuminance.Length == after[1].NormalizedLuminance.Length &&
+        RowVisualSignatureExtractor.Distance(before[2], after[0]) <= RowAdvanceEvaluator.MatchTolerance &&
+        RowVisualSignatureExtractor.Distance(before[3], after[1]) <= RowAdvanceEvaluator.MatchTolerance;
+
     public bool Observe(SelectionAnchorObservation baseline, SelectionAnchorObservation current,
         RowAdvanceEvidence decision, RowVisualSignature[] before, RowVisualSignature[] after,
         bool stable, bool thumbFresh, int? delta, double pixelsPerRow, bool conflict)
@@ -186,9 +208,7 @@ internal sealed class OvershootRecovery
             || !baseline.Unique || baseline.Row != 3 || !current.Unique || current.Row != 1
             || baseline.Column is null || current.Column != baseline.Column
             || decision.Decision != RowAdvanceDecision.TwoRows || !decision.Strong
-            || before.Length != 4 || after.Length != 4
-            || RowVisualSignatureExtractor.Distance(before[2], after[0]) > RowAdvanceEvaluator.MatchTolerance
-            || RowVisualSignatureExtractor.Distance(before[3], after[1]) > RowAdvanceEvaluator.MatchTolerance)
+            || !OverlapMatches(before, after))
         {
             matches = 0;
             return false;
